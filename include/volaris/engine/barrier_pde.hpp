@@ -24,16 +24,27 @@ public:
       std::mdspan<const Real, std::extents<std::size_t, std::dynamic_extent,
                                            std::dynamic_extent>>;
 
-  /// 单个离散观察日定义：触发条件为 S <= lower_barrier 或 S >= upper_barrier，
-  /// 触发支付为 slope * S + intercept。缺失侧保持默认值 -inf / +inf
+  /// 单个分段线性区间定义：
+  /// 将 (-inf, +inf) 划分为若干按 upper_bound 严格递增排列的区间，末段
+  /// upper_bound 须为 +inf。include_upper 控制有限右端点归属本段（S <=
+  /// upper_bound）还是下一段（S < upper_bound）。
+  /// - continues == false：触发结算，价值为 slope * S + intercept
+  /// - continues == true ：继续存续并叠加现金流，价值为 V^+(t, S) + slope * S
+  /// + intercept
+  struct Segment {
+    Real upper_bound = std::numeric_limits<Real>::infinity();
+    bool include_upper{true};
+    bool continues{false};
+    Real slope{};
+    Real intercept{};
+  };
+
+  /// 单个离散观察日（含到期日）定义：由若干按 upper_bound 严格递增的
+  /// Segment 组成。到期日（observations.back()）所有分段须满足 continues ==
+  /// false。
   struct Observation {
     Real time{};
-    Real lower_barrier = -std::numeric_limits<Real>::infinity();
-    Real lower_slope{};
-    Real lower_intercept{};
-    Real upper_barrier = std::numeric_limits<Real>::infinity();
-    Real upper_slope{};
-    Real upper_intercept{};
+    std::vector<Segment> segments;
   };
 
   /// 连续观察障碍定义（在整个 [T_0, T_M] 存续期生效）：
@@ -65,15 +76,13 @@ public:
 
   /// 离散观察与连续观察均为必选参数，支持任意自由组合：
   /// - 纯离散观察：continuous_barrier 传 ContinuousBarrier{}
-  /// - 纯连续观察：observations 仅传到期日一项（可含到期折点）
+  /// - 纯连续观察：observations 仅传到期日一项（用 segments 描述分段线性终值）
   /// - 混合观察：同时传入离散观察日列表与连续障碍条款
   ///
   /// @param valuation_time     估值时刻 T_0（年）
   /// @param observations       按时间严格递增的离散观察日列表，最后一项为到期日
   /// T_M
   /// @param continuous_barrier 存续期内的连续观察障碍条款（必选）
-  /// @param terminal_slope     到期未触发时的终值斜率 a_M
-  /// @param terminal_intercept 到期未触发时的终值截距 b_M
   /// @param grid               空间与时间离散参数
   /// @param rate               无风险利率曲线 r(t)
   /// @param dividend           连续股息率曲线 q(t)
@@ -81,12 +90,10 @@ public:
   /// @param extra_dates        额外关键日期（如波动率期限节点），须位于 [T_0,
   /// T_M]
   BarrierPDE(Real valuation_time, std::vector<Observation> observations,
-             ContinuousBarrier continuous_barrier, Real terminal_slope,
-             Real terminal_intercept, Grid grid, Curve rate, Curve dividend,
-             LocalVol volatility, std::vector<Real> extra_dates = {})
+             ContinuousBarrier continuous_barrier, Grid grid, Curve rate,
+             Curve dividend, LocalVol volatility,
+             std::vector<Real> extra_dates = {})
       : valuation_time_(valuation_time), observations_(std::move(observations)),
-        terminal_slope_(terminal_slope),
-        terminal_intercept_(terminal_intercept),
         cont_(std::move(continuous_barrier)),
         has_cont_lower_(std::isfinite(cont_.lower_barrier)),
         has_cont_upper_(std::isfinite(cont_.upper_barrier)) {
@@ -105,17 +112,16 @@ public:
     if (has_cont_upper_ && spot >= cont_.upper_barrier)
       return cont_upper_payoff(valuation_time_, spot);
 
-    // 若估值日是第一个观察日
+    // 若估值日恰好是首个观察日（含到期日）
     const auto &first = observations_.front();
     if (first.time == valuation_time_) {
-      if (spot <= first.lower_barrier)
-        return std::fma(spot, first.lower_slope, first.lower_intercept);
-      if (spot >= first.upper_barrier)
-        return std::fma(spot, first.upper_slope, first.upper_intercept);
-      if (observations_.size() == 1)
-        return std::fma(spot, terminal_slope_, terminal_intercept_);
+      const auto &seg = find_segment(first, spot);
+      const Real cash = std::fma(spot, seg.slope, seg.intercept);
+      if (!seg.continues)
+        return cash;
+      return interpolate_t0_active(t0_price_, prices_, spot) + cash;
     }
-    // 否则进行插值
+
     return interpolate_t0_active(t0_price_, prices_, spot);
   }
 
@@ -127,15 +133,12 @@ public:
     if (has_cont_upper_ && spot >= cont_.upper_barrier)
       return cont_.upper_slope;
 
-    // 若估值日是第一个观察日
     const auto &first = observations_.front();
     if (first.time == valuation_time_) {
-      if (spot <= first.lower_barrier)
-        return first.lower_slope;
-      if (spot >= first.upper_barrier)
-        return first.upper_slope;
-      if (observations_.size() == 1)
-        return terminal_slope_;
+      const auto &seg = find_segment(first, spot);
+      if (!seg.continues)
+        return seg.slope;
+      return interpolate_t0_active(t0_delta_, deltas_, spot) + seg.slope;
     }
 
     return interpolate_t0_active(t0_delta_, deltas_, spot);
@@ -144,7 +147,7 @@ public:
   /// 查询估值时刻 T_0 对应标的现价的 Gamma（∂²V/∂S²）
   Real gamma(Real spot) const {
     check_spot_in_range(spot);
-    if (is_triggered_or_mature_at_t0(spot))
+    if (is_settled_at_t0(spot))
       return Real{0};
     return interpolate_t0_active(t0_gamma_, gammas_, spot);
   }
@@ -159,11 +162,8 @@ public:
       return cont_.upper_intercept_deriv(valuation_time_);
 
     const auto &first = observations_.front();
-    if (first.time == valuation_time_) {
-      if (spot <= first.lower_barrier || spot >= first.upper_barrier ||
-          observations_.size() == 1)
-        return Real{0};
-    }
+    if (first.time == valuation_time_ && !find_segment(first, spot).continues)
+      return Real{0};
 
     return interpolate_t0_active(t0_theta_, thetas_, spot);
   }
@@ -171,7 +171,7 @@ public:
   /// 查询估值时刻 T_0 对应标的现价的 Vega（∂V/∂σ，平行平移）
   Real vega(Real spot) const {
     check_spot_in_range(spot);
-    if (is_triggered_or_mature_at_t0(spot))
+    if (is_settled_at_t0(spot))
       return Real{0};
     return interpolate_t0_active(t0_vega_, vegas_, spot);
   }
@@ -188,31 +188,31 @@ public:
   }
 
   /// 期权价格曲面，形状为 [times().size(), spots().size()]
-  /// 连续障碍死区与离散观察日触发区为解析触发支付，存续区为光滑存续价值 V^+
+  /// 连续障碍死区与离散结算区为解析支付，存续区为 V^+（叠加该段现金流）
   SurfaceView price_surface() const noexcept {
     return SurfaceView(prices_.data(), times_.size(), spots_.size());
   }
 
   /// Delta 曲面（∂V/∂S），形状为 [times().size(), spots().size()]
-  /// 死区与离散触发区为对应支付斜率，连续障碍端点为存活区单侧极限
+  /// 死区与离散结算区为对应支付斜率，连续障碍端点为存活区单侧极限
   SurfaceView delta_surface() const noexcept {
     return SurfaceView(deltas_.data(), times_.size(), spots_.size());
   }
 
   /// Gamma 曲面（∂²V/∂S²），形状为 [times().size(), spots().size()]
-  /// 死区、离散触发区、到期日及线性外推边界为 0，连续障碍端点由 PDE 反解
+  /// 死区、离散结算区、到期日及线性外推边界为 0，连续障碍端点由 PDE 反解
   SurfaceView gamma_surface() const noexcept {
     return SurfaceView(gammas_.data(), times_.size(), spots_.size());
   }
 
   /// Theta 曲面（∂V/∂t，年化），形状为 [times().size(), spots().size()]
-  /// 连续障碍端点与死区为 b'(t)，离散触发区与到期非连续障碍区为 0
+  /// 连续障碍端点与死区为 b'(t)，离散结算区与到期非连续障碍区为 0
   SurfaceView theta_surface() const noexcept {
     return SurfaceView(thetas_.data(), times_.size(), spots_.size());
   }
 
   /// Vega 曲面（∂V/∂σ，平行平移），形状为 [times().size(), spots().size()]
-  /// 通过伴随非齐次 PDE 同步回推得到，连续/离散触发区与到期日为 0
+  /// 通过伴随非齐次 PDE 同步回推得到，连续/离散结算区与到期日为 0
   SurfaceView vega_surface() const noexcept {
     return SurfaceView(vegas_.data(), times_.size(), spots_.size());
   }
@@ -220,8 +220,6 @@ public:
 private:
   Real valuation_time_;
   std::vector<Observation> observations_;
-  Real terminal_slope_;
-  Real terminal_intercept_;
   ContinuousBarrier cont_;
   bool has_cont_lower_{false};
   bool has_cont_upper_{false};
@@ -237,7 +235,7 @@ private:
   std::vector<Real> vegas_;  // 长度 Nt * Ns，行优先存储 ν[ti, j]
 
   // 仅当 T_0 == T_1 < T_M 时保存活动区间 [active_low_, active_high_] 上的光滑
-  // V^+ 及 Greeks
+  // V^+ 及 Greeks（不含估值日当期离散现金流）
   std::vector<Real> t0_price_;
   std::vector<Real> t0_delta_;
   std::vector<Real> t0_gamma_;
@@ -248,27 +246,40 @@ private:
     return (v - u) * std::fma(std::midpoint(u, v), slope, intercept);
   }
 
+  // 判断给定标的价格 s 是否落在某个分段之前
+  static bool ends_before(const Segment &seg, Real s) noexcept {
+    return seg.include_upper ? seg.upper_bound < s : seg.upper_bound <= s;
+  }
+
+  static const Segment &find_segment(const Observation &obs, Real s) noexcept {
+    return *std::lower_bound(obs.segments.begin(), obs.segments.end(), s,
+                             ends_before);
+  }
+
+  // 网格节点升序，末段止于 +inf，同一行上的游标只需向右移动。
+  static const Segment &advance_segment(const Segment *&cursor,
+                                        Real s) noexcept {
+    while (ends_before(*cursor, s))
+      ++cursor;
+    return *cursor;
+  }
+
   void check_spot_in_range(Real spot) const {
     if (!(spot >= spots_.front() && spot <= spots_.back()))
       throw std::out_of_range("Spot outside price grid");
   }
 
-  // 判断标的现价是否在估值日 T_0 触发连续障碍
-  // 或估值日恰好是第一个观察日时 T_0 = T_1 触发离散障碍
-  bool is_triggered_or_mature_at_t0(Real spot) const {
-    // 触发连续障碍
+  // 判断标的现价是否在估值日 T_0 触发连续障碍，
+  // 或估值日恰好是首个观察日（含到期日）且落入非存续结算分段
+  bool is_settled_at_t0(Real spot) const {
     if (has_cont_lower_ && spot <= cont_.lower_barrier)
       return true;
     if (has_cont_upper_ && spot >= cont_.upper_barrier)
       return true;
 
-    // 触发离散障碍
     const auto &first = observations_.front();
-    if (first.time == valuation_time_) {
-      if (spot <= first.lower_barrier || spot >= first.upper_barrier ||
-          observations_.size() == 1)
-        return true;
-    }
+    if (first.time == valuation_time_ && !find_segment(first, spot).continues)
+      return true;
     return false;
   }
 
@@ -285,8 +296,7 @@ private:
                              Real spot) const {
     const std::size_t m = active_high_ - active_low_ + 1;
 
-    // 若 t0_active_override 非空，则用它进行插值
-    // 否则使用 surface_buf 的第 0 行
+    // 若 t0_active_override 非空，则用它进行插值；否则使用 surface_buf 第 0 行
     const std::span<const Real> slice =
         !t0_active_override.empty()
             ? std::span<const Real>(t0_active_override)
@@ -308,10 +318,8 @@ private:
                        const std::vector<Real> &extra_dates) {
     constexpr Real inf = std::numeric_limits<Real>::infinity();
 
-    if (observations_.empty() || !std::isfinite(valuation_time_) ||
-        !std::isfinite(terminal_slope_) ||
-        !std::isfinite(terminal_intercept_) || !rate || !dividend ||
-        !volatility ||
+    if (observations_.empty() || !std::isfinite(valuation_time_) || !rate ||
+        !dividend || !volatility ||
         !(grid.min_spot >= 0 && grid.max_spot > grid.min_spot &&
           std::isfinite(grid.max_spot) && grid.intervals >= 2 &&
           grid.intervals < std::numeric_limits<std::size_t>::max() &&
@@ -353,26 +361,41 @@ private:
 
     for (std::size_t i = 0; i < observations_.size(); ++i) {
       const auto &o = observations_[i];
+      const bool is_maturity = (i + 1 == observations_.size());
       if (!std::isfinite(o.time) || o.time < valuation_time_ ||
           (i > 0 && o.time <= observations_[i - 1].time))
         throw std::invalid_argument("Invalid observation dates");
 
-      const bool has_lower = std::isfinite(o.lower_barrier);
-      const bool has_upper = std::isfinite(o.upper_barrier);
-      if ((!has_lower && o.lower_barrier != -inf) ||
-          (!has_upper && o.upper_barrier != inf) ||
-          !(o.lower_barrier < o.upper_barrier))
-        throw std::invalid_argument("Invalid barrier levels");
+      if (o.segments.empty())
+        throw std::invalid_argument(
+            "Observation must contain at least one segment");
 
-      if ((has_lower && !(grid.min_spot < o.lower_barrier &&
-                          o.lower_barrier < grid.max_spot)) ||
-          (has_upper && !(grid.min_spot < o.upper_barrier &&
-                          o.upper_barrier < grid.max_spot)))
-        throw std::invalid_argument("Barrier must lie strictly inside grid");
+      for (std::size_t idx = 0; idx < o.segments.size(); ++idx) {
+        const auto &seg = o.segments[idx];
+        const bool is_last = (idx + 1 == o.segments.size());
 
-      if (!std::isfinite(o.lower_slope) || !std::isfinite(o.lower_intercept) ||
-          !std::isfinite(o.upper_slope) || !std::isfinite(o.upper_intercept))
-        throw std::invalid_argument("Invalid barrier payoff coefficients");
+        if (is_last) {
+          if (seg.upper_bound != inf)
+            throw std::invalid_argument(
+                "Last segment upper_bound must be +infinity");
+        } else {
+          if (!std::isfinite(seg.upper_bound) ||
+              !(grid.min_spot < seg.upper_bound &&
+                seg.upper_bound < grid.max_spot))
+            throw std::invalid_argument(
+                "Segment breakpoint must lie strictly inside grid");
+          if (idx > 0 && !(seg.upper_bound > o.segments[idx - 1].upper_bound))
+            throw std::invalid_argument(
+                "Segment upper_bounds must be strictly increasing");
+        }
+
+        if (!std::isfinite(seg.slope) || !std::isfinite(seg.intercept))
+          throw std::invalid_argument("Invalid segment payoff coefficients");
+
+        if (is_maturity && seg.continues)
+          throw std::invalid_argument(
+              "Maturity observation segments cannot continue");
+      }
     }
 
     const Real maturity = observations_.back().time;
@@ -414,7 +437,7 @@ private:
     std::sort(pins.begin(), pins.end());
     pins.erase(std::unique(pins.begin(), pins.end()), pins.end());
 
-    // 2. 收集所有加密中心（含 extra_centers、pins 与离散障碍）
+    // 2. 收集所有加密中心（含 extra_centers、pins 与离散分段断点）
     std::vector<Real> centers = grid.extra_centers;
     for (Real s : centers) {
       if (!(grid.min_spot < s && s < grid.max_spot))
@@ -423,10 +446,15 @@ private:
     }
     centers.insert(centers.end(), pins.begin(), pins.end());
     for (const auto &o : observations_) {
-      if (std::isfinite(o.lower_barrier))
-        centers.push_back(o.lower_barrier);
-      if (std::isfinite(o.upper_barrier))
-        centers.push_back(o.upper_barrier);
+      for (std::size_t idx = 0; idx + 1 < o.segments.size(); ++idx) {
+        const auto &left_seg = o.segments[idx];
+        const auto &right_seg = o.segments[idx + 1];
+        if (left_seg.continues != right_seg.continues ||
+            left_seg.slope != right_seg.slope ||
+            left_seg.intercept != right_seg.intercept) {
+          centers.push_back(left_seg.upper_bound);
+        }
+      }
     }
     std::sort(centers.begin(), centers.end());
     centers.erase(std::unique(centers.begin(), centers.end()), centers.end());
@@ -626,12 +654,20 @@ private:
     return step_thetas;
   }
 
-  /// 第 3 节：活动切片上离散观察日与到期日的单元平均（Cell Averaging）
+  /// 第 3 节：活动切片上任意分段线性观察日与到期日的单元平均（Cell Averaging）
+  /// - 仅当控制单元 (l, r) 内存在 continues 状态切换时，对存续价值 V^+ 与 Vega
+  ///   使用完全相同的积分权重做单元平均；
+  /// - 若单元内所有分段 continues 一致、仅现金流系数变化，则保留节点原值
+  /// prev[k]
+  ///   （与 Vega 权重严格一致），仅对现金流做单元平均；
+  /// - 若无实际条款变化（含拆出相同分段），直接取节点值避免非均匀网格偏移。
   void apply_observation(std::span<const Real> active_spots,
-                         const Observation &obs, bool is_maturity,
+                         const Observation &obs, bool for_vega,
                          std::span<const Real> prev,
                          std::span<Real> next) const {
     const std::size_t m = active_spots.size();
+    auto node_seg = obs.segments.data();
+    auto cell_first = node_seg;
 
     auto interp_integral = [&](std::size_t k, Real u, Real v) {
       if (u == v)
@@ -643,45 +679,51 @@ private:
 
     for (std::size_t k = 0; k < m; ++k) {
       const Real s = active_spots[k];
+      const auto &seg = advance_segment(node_seg, s);
 
-      if (k > 0 && k + 1 < m) {
+      if (obs.segments.size() > 1 && k > 0 && k + 1 < m) {
         const Real l = std::midpoint(active_spots[k - 1], s);
         const Real r = std::midpoint(s, active_spots[k + 1]);
-        const bool crosses = (l < obs.lower_barrier && obs.lower_barrier < r) ||
-                             (l < obs.upper_barrier && obs.upper_barrier < r);
 
-        if (crosses) {
-          const Real x = std::clamp(obs.lower_barrier, l, r);
-          const Real y = std::clamp(obs.upper_barrier, l, r);
+        // 积分只考虑开区间 (l, r) 内的断点，与端点归属无关。
+        while (cell_first->upper_bound <= l)
+          ++cell_first;
+        auto cell_last = cell_first;
+        bool cont_changes = false;
+        bool cash_changes = false;
+        while (cell_last->upper_bound < r) {
+          const auto &left = *cell_last;
+          const auto &right = cell_last[1];
+          cont_changes |= left.continues != right.continues;
+          cash_changes |=
+              left.slope != right.slope || left.intercept != right.intercept;
+          ++cell_last;
+        }
+
+        if (cont_changes || (cash_changes && !for_vega)) {
           Real area = 0;
-
-          if (x > l)
-            area += linear_integral(l, x, obs.lower_slope, obs.lower_intercept);
-          if (y > x) {
-            if (is_maturity) {
-              area +=
-                  linear_integral(x, y, terminal_slope_, terminal_intercept_);
-            } else {
-              const Real z = std::clamp(s, x, y);
-              area += interp_integral(k - 1, x, z) + interp_integral(k, z, y);
+          Real u = l;
+          for (auto part = cell_first; part <= cell_last; ++part) {
+            const Real v = std::min(r, part->upper_bound);
+            if (!for_vega &&
+                (part->slope != Real{0} || part->intercept != Real{0}))
+              area += linear_integral(u, v, part->slope, part->intercept);
+            if (cont_changes && part->continues) {
+              const Real z = std::clamp(s, u, v);
+              area += interp_integral(k - 1, u, z) + interp_integral(k, z, v);
             }
+            u = v;
           }
-          if (r > y)
-            area += linear_integral(y, r, obs.upper_slope, obs.upper_intercept);
-
           next[k] = area / (r - l);
+          if (!cont_changes && seg.continues)
+            next[k] += prev[k];
           continue;
         }
       }
 
-      if (s <= obs.lower_barrier)
-        next[k] = std::fma(s, obs.lower_slope, obs.lower_intercept);
-      else if (s >= obs.upper_barrier)
-        next[k] = std::fma(s, obs.upper_slope, obs.upper_intercept);
-      else
-        next[k] = is_maturity
-                      ? std::fma(s, terminal_slope_, terminal_intercept_)
-                      : prev[k];
+      const Real cash =
+          for_vega ? Real{0} : std::fma(s, seg.slope, seg.intercept);
+      next[k] = seg.continues ? (prev[k] + cash) : cash;
     }
   }
 
@@ -779,25 +821,6 @@ private:
                    upper[k] * (v[k + 1] - v[k]);
         vega_src[k] = vs * s * g;
       }
-    }
-  }
-
-  /// 仅计算活动切片上的 Vega PDE 源项 σ(t, S) S² Γ（CN 步缺失上层源项时兜底）
-  void compute_vega_source(Real t, std::span<const Real> active_spots,
-                           std::span<const Real> v, std::span<Real> vega_src,
-                           const LocalVol &volatility) const {
-    const std::size_t m = active_spots.size();
-    vega_src.front() = Real{0};
-    vega_src.back() = Real{0};
-    for (std::size_t k = 1; k + 1 < m; ++k) {
-      const Real s = active_spots[k];
-      const Real hm = s - active_spots[k - 1];
-      const Real hp = active_spots[k + 1] - s;
-      const Real hsum = hm + hp;
-      const Real g = (Real{2} / (hm * hsum)) * v[k - 1] -
-                     (Real{2} / (hm * hp)) * v[k] +
-                     (Real{2} / (hp * hsum)) * v[k + 1];
-      vega_src[k] = volatility(t, s) * s * s * g;
     }
   }
 
@@ -906,6 +929,7 @@ private:
           has_cont_lower_ ? cont_.lower_intercept_deriv(t_mat) : Real{0};
       const Real th_hi =
           has_cont_upper_ ? cont_.upper_intercept_deriv(t_mat) : Real{0};
+      auto node_seg = mat_obs.segments.data();
       for (std::size_t j = 0; j < ns; ++j) {
         const Real s = spots_[j];
         if (has_cont_lower_ && j <= lo) {
@@ -916,15 +940,10 @@ private:
           p_row[j] = cont_upper_payoff(t_mat, s);
           d_row[j] = cont_.upper_slope;
           th_row[j] = th_hi;
-        } else if (s <= mat_obs.lower_barrier) {
-          p_row[j] = std::fma(s, mat_obs.lower_slope, mat_obs.lower_intercept);
-          d_row[j] = mat_obs.lower_slope;
-        } else if (s >= mat_obs.upper_barrier) {
-          p_row[j] = std::fma(s, mat_obs.upper_slope, mat_obs.upper_intercept);
-          d_row[j] = mat_obs.upper_slope;
         } else {
-          p_row[j] = std::fma(s, terminal_slope_, terminal_intercept_);
-          d_row[j] = terminal_slope_;
+          const auto &seg = advance_segment(node_seg, s);
+          p_row[j] = std::fma(s, seg.slope, seg.intercept);
+          d_row[j] = seg.slope;
         }
       }
     }
@@ -938,8 +957,6 @@ private:
     std::vector<Real> m_late_l(m - 1), m_late_d(m), m_late_u(m - 1);
     std::vector<Real> m_early_l(m - 1), m_early_d(m), m_early_u(m - 1);
     std::vector<Real> lhs_l(m - 1), lhs_d(m), lhs_u(m - 1);
-    bool has_late_matrix = false;
-    bool has_late_source = false;
 
     // gtsv 会原位覆写三对角数组，每次求解前均从 m_early_* 重新构造 I + scale *
     // M^{n-1}， 并将连续障碍端点行置为 Dirichlet 单位行
@@ -967,8 +984,9 @@ private:
         throw std::runtime_error("Tridiagonal solve failed");
     };
 
-    // PDE 初值对到期跳跃做单元平均，并对连续障碍端点强制施加到期边界值
-    apply_observation(active_spots, observations_[obs_idx], true, {}, pde_curr);
+    // PDE 初值对到期跳跃与折点做单元平均，并对连续障碍端点强制施加到期边界值
+    apply_observation(active_spots, observations_[obs_idx], false, {},
+                      pde_curr);
     if (has_cont_lower_)
       pde_curr.front() = cont_lower_payoff(times_.back(), active_spots.front());
     if (has_cont_upper_)
@@ -988,15 +1006,8 @@ private:
       if (theta == Real{1}) {
         std::copy(pde_curr.begin(), pde_curr.end(), pde_next.begin());
       } else {
-        if (!has_late_matrix) {
-          assemble(t_late, active_spots, rate, dividend, volatility, m_late_l,
-                   m_late_d, m_late_u);
-        }
-        if (!has_late_source) {
-          compute_vega_source(t_late, active_spots, pde_curr, src_late,
-                              volatility);
-        }
-
+        // 每个观察日（含到期日）的首个回推步都是隐式步，后续 CN
+        // 步可复用上一步的矩阵与源项。
         const Real w_late = (Real{1} - theta) * dt;
         for (std::size_t k = 0; k < m; ++k) {
           Real mv = m_late_d[k] * pde_curr[k];
@@ -1061,11 +1072,10 @@ private:
       m_late_l.swap(m_early_l);
       m_late_d.swap(m_early_d);
       m_late_u.swap(m_early_u);
-      has_late_matrix = true;
       src_late.swap(src_early);
-      has_late_source = true;
 
-      // 2.4 写入活动切片对外曲面；若 t_early 为中间离散观察日，截断并做单元平均
+      // 2.4 写入活动切片对外曲面；若 t_early 为中间离散观察日，按分段截断/叠加
+      // 现金流，并对内部态做单元平均以便继续回推
       if (obs_idx > 0 && t_early == observations_[obs_idx - 1].time) {
         --obs_idx;
         const auto &obs = observations_[obs_idx];
@@ -1078,6 +1088,7 @@ private:
           t0_vega_ = vega_curr;
         }
 
+        auto node_seg = obs.segments.data();
         for (std::size_t k = 0; k < m; ++k) {
           const std::size_t j = lo + k;
           const Real s = active_spots[k];
@@ -1087,21 +1098,20 @@ private:
           if (is_cont_bnd) {
             p_row[j] = pde_curr[k];
             v_row[j] = Real{0};
-          } else if (s <= obs.lower_barrier) {
-            p_row[j] = std::fma(s, obs.lower_slope, obs.lower_intercept);
-            d_row[j] = obs.lower_slope;
-            g_row[j] = Real{0};
-            th_row[j] = Real{0};
-            v_row[j] = Real{0};
-          } else if (s >= obs.upper_barrier) {
-            p_row[j] = std::fma(s, obs.upper_slope, obs.upper_intercept);
-            d_row[j] = obs.upper_slope;
-            g_row[j] = Real{0};
-            th_row[j] = Real{0};
-            v_row[j] = Real{0};
           } else {
-            p_row[j] = pde_curr[k];
-            v_row[j] = vega_curr[k];
+            const auto &seg = advance_segment(node_seg, s);
+            const Real cash = std::fma(s, seg.slope, seg.intercept);
+            if (seg.continues) {
+              p_row[j] = pde_curr[k] + cash;
+              d_row[j] += seg.slope;
+              v_row[j] = vega_curr[k];
+            } else {
+              p_row[j] = cash;
+              d_row[j] = seg.slope;
+              g_row[j] = Real{0};
+              th_row[j] = Real{0};
+              v_row[j] = Real{0};
+            }
           }
         }
 
@@ -1109,24 +1119,16 @@ private:
           apply_observation(active_spots, obs, false, pde_curr, pde_next);
           pde_curr.swap(pde_next);
           if (has_cont_lower_)
-            pde_curr.front() = cont_lower_payoff(t_early, active_spots.front());
+            pde_curr.front() = price_left_bc;
           if (has_cont_upper_)
-            pde_curr.back() = cont_upper_payoff(t_early, active_spots.back());
+            pde_curr.back() = price_right_bc;
 
-          const Observation vega_obs{
-              .time = obs.time,
-              .lower_barrier = obs.lower_barrier,
-              .upper_barrier = obs.upper_barrier,
-          };
-          apply_observation(active_spots, vega_obs, false, vega_curr,
-                            vega_next);
+          apply_observation(active_spots, obs, true, vega_curr, vega_next);
           vega_curr.swap(vega_next);
           if (has_cont_lower_)
             vega_curr.front() = Real{0};
           if (has_cont_upper_)
             vega_curr.back() = Real{0};
-
-          has_late_source = false;
         }
       } else {
         std::copy(pde_curr.begin(), pde_curr.end(),
