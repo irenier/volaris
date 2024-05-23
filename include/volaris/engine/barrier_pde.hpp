@@ -9,6 +9,7 @@
 #include <functional>
 #include <limits>
 #include <mdspan>
+#include <print>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -16,14 +17,24 @@
 
 namespace volaris::engine {
 
-template <std::floating_point Real> class BarrierPDE {
-public:
-  using Curve = std::function<Real(Real)>;
-  using LocalVol = std::function<Real(Real, Real)>;
-  using SurfaceView =
-      std::mdspan<const Real, std::extents<std::size_t, std::dynamic_extent,
-                                           std::dynamic_extent>>;
+template <typename F, typename Real>
+concept Curve =
+    std::floating_point<Real> && std::regular_invocable<const F &, Real> &&
+    std::convertible_to<std::invoke_result_t<const F &, Real>, Real>;
 
+template <typename F, typename Real>
+concept LocalVol =
+    std::floating_point<Real> &&
+    std::regular_invocable<const F &, Real, Real> &&
+    std::convertible_to<std::invoke_result_t<const F &, Real, Real>, Real>;
+
+template <std::floating_point Real = double>
+using SurfaceView =
+    std::mdspan<const Real, std::extents<std::size_t, std::dynamic_extent,
+                                         std::dynamic_extent>>;
+
+template <std::floating_point Real = double> class BarrierPDE {
+public:
   /// 单个分段线性区间定义：
   /// 将 (-inf, +inf) 划分为若干按 upper_bound 严格递增排列的区间，末段
   /// upper_bound 须为 +inf。include_upper 控制有限右端点归属本段（S <=
@@ -50,17 +61,17 @@ public:
   /// 连续观察障碍定义（在整个 [T_0, T_M] 存续期生效）：
   /// 触发条件为 S <= lower_barrier 或 S >= upper_barrier，
   /// 时刻 t 的触发支付为 slope * S + intercept(t)（intercept 为空表示 0）
-  /// 若提供 intercept，则必须同时提供对应的导数函数 intercept_deriv（b'(t)）
+  /// intercept 与对应导数函数 intercept_deriv（b'(t)）必须同时提供或同时省略
   /// 若无连续观察障碍，传入默认构造的 ContinuousBarrier{} 即可
   struct ContinuousBarrier {
     Real lower_barrier = -std::numeric_limits<Real>::infinity();
     Real lower_slope{};
-    Curve lower_intercept{};
-    Curve lower_intercept_deriv{};
+    std::function<Real(Real)> lower_intercept{};
+    std::function<Real(Real)> lower_intercept_deriv{};
     Real upper_barrier = std::numeric_limits<Real>::infinity();
     Real upper_slope{};
-    Curve upper_intercept{};
-    Curve upper_intercept_deriv{};
+    std::function<Real(Real)> upper_intercept{};
+    std::function<Real(Real)> upper_intercept_deriv{};
   };
 
   struct Grid {
@@ -88,15 +99,19 @@ public:
   /// @param dividend           连续股息率曲线 q(t)
   /// @param volatility         局部波动率 σ(t, S)
   /// @param extra_dates        额外关键日期（如波动率期限节点），须位于 [T_0,
-  /// T_M]
+  /// T_M]，与观察日一样在日期左侧使用 Rannacher 半步
+  template <Curve<Real> RateCurve, Curve<Real> DivCurve,
+            LocalVol<Real> VolModel>
   BarrierPDE(Real valuation_time, std::vector<Observation> observations,
-             ContinuousBarrier continuous_barrier, Grid grid, Curve rate,
-             Curve dividend, LocalVol volatility,
-             std::vector<Real> extra_dates = {})
+             ContinuousBarrier continuous_barrier, Grid grid,
+             const RateCurve &rate, const DivCurve &dividend,
+             const VolModel &volatility, std::vector<Real> extra_dates = {},
+             bool store_surfaces = false)
       : valuation_time_(valuation_time), observations_(std::move(observations)),
         cont_(std::move(continuous_barrier)),
         has_cont_lower_(std::isfinite(cont_.lower_barrier)),
-        has_cont_upper_(std::isfinite(cont_.upper_barrier)) {
+        has_cont_upper_(std::isfinite(cont_.upper_barrier)),
+        store_surfaces_(store_surfaces) {
     validate_inputs(grid, rate, dividend, volatility, extra_dates);
     build_price_grid(grid);
     auto step_thetas =
@@ -187,34 +202,52 @@ public:
     return {active_low_, active_high_};
   }
 
-  /// 期权价格曲面，形状为 [times().size(), spots().size()]
-  /// 连续障碍死区与离散结算区为解析支付，存续区为 V^+（叠加该段现金流）
-  SurfaceView price_surface() const noexcept {
-    return SurfaceView(prices_.data(), times_.size(), spots_.size());
+  /// 是否保存了全时空价格与 Greeks 曲面
+  bool has_surfaces() const noexcept { return store_surfaces_; }
+
+  /// 期权价格曲面，形状为 [times().size(), spots().size()]；未开启
+  /// store_surfaces 时为空 连续障碍死区与离散结算区为解析支付，存续区为
+  /// V^+（叠加该段现金流）
+  SurfaceView<Real> price_surface() const noexcept {
+    return prices_.empty() ? SurfaceView<Real>{}
+                           : SurfaceView<Real>(prices_.data(), times_.size(),
+                                               spots_.size());
   }
 
-  /// Delta 曲面（∂V/∂S），形状为 [times().size(), spots().size()]
+  /// Delta 曲面（∂V/∂S），形状为 [times().size(), spots().size()]；未开启
+  /// store_surfaces 时为空
   /// 死区与离散结算区为对应支付斜率，连续障碍端点为存活区单侧极限
-  SurfaceView delta_surface() const noexcept {
-    return SurfaceView(deltas_.data(), times_.size(), spots_.size());
+  SurfaceView<Real> delta_surface() const noexcept {
+    return deltas_.empty() ? SurfaceView<Real>{}
+                           : SurfaceView<Real>(deltas_.data(), times_.size(),
+                                               spots_.size());
   }
 
-  /// Gamma 曲面（∂²V/∂S²），形状为 [times().size(), spots().size()]
-  /// 死区、离散结算区、到期日及线性外推边界为 0，连续障碍端点由 PDE 反解
-  SurfaceView gamma_surface() const noexcept {
-    return SurfaceView(gammas_.data(), times_.size(), spots_.size());
+  /// Gamma 曲面（∂²V/∂S²），形状为 [times().size(), spots().size()]；未开启
+  /// store_surfaces 时为空 死区、离散结算区、到期日及线性外推边界为
+  /// 0，连续障碍端点由 PDE 反解
+  SurfaceView<Real> gamma_surface() const noexcept {
+    return gammas_.empty() ? SurfaceView<Real>{}
+                           : SurfaceView<Real>(gammas_.data(), times_.size(),
+                                               spots_.size());
   }
 
-  /// Theta 曲面（∂V/∂t，年化），形状为 [times().size(), spots().size()]
-  /// 连续障碍端点与死区为 b'(t)，离散结算区与到期非连续障碍区为 0
-  SurfaceView theta_surface() const noexcept {
-    return SurfaceView(thetas_.data(), times_.size(), spots_.size());
+  /// Theta 曲面（∂V/∂t，年化），形状为 [times().size(), spots().size()]；未开启
+  /// store_surfaces 时为空 连续障碍端点与死区为
+  /// b'(t)，离散结算区与到期非连续障碍区为 0
+  SurfaceView<Real> theta_surface() const noexcept {
+    return thetas_.empty() ? SurfaceView<Real>{}
+                           : SurfaceView<Real>(thetas_.data(), times_.size(),
+                                               spots_.size());
   }
 
-  /// Vega 曲面（∂V/∂σ，平行平移），形状为 [times().size(), spots().size()]
-  /// 通过伴随非齐次 PDE 同步回推得到，连续/离散结算区与到期日为 0
-  SurfaceView vega_surface() const noexcept {
-    return SurfaceView(vegas_.data(), times_.size(), spots_.size());
+  /// Vega 曲面（∂V/∂σ，平行平移），形状为 [times().size(),
+  /// spots().size()]；未开启 store_surfaces 时为空 通过伴随非齐次 PDE
+  /// 同步回推得到，连续/离散结算区与到期日为 0
+  SurfaceView<Real> vega_surface() const noexcept {
+    return vegas_.empty()
+               ? SurfaceView<Real>{}
+               : SurfaceView<Real>(vegas_.data(), times_.size(), spots_.size());
   }
 
 private:
@@ -223,6 +256,7 @@ private:
   ContinuousBarrier cont_;
   bool has_cont_lower_{false};
   bool has_cont_upper_{false};
+  bool store_surfaces_{false};
   std::size_t active_low_{0};
   std::size_t active_high_{0};
 
@@ -234,8 +268,8 @@ private:
   std::vector<Real> thetas_; // 长度 Nt * Ns，行优先存储 Θ[ti, j]
   std::vector<Real> vegas_;  // 长度 Nt * Ns，行优先存储 ν[ti, j]
 
-  // 仅当 T_0 == T_1 < T_M 时保存活动区间 [active_low_, active_high_] 上的光滑
-  // V^+ 及 Greeks（不含估值日当期离散现金流）
+  // 仅保存估值切片或估值日有离散观察时，标量查询使用观察后的光滑 V^+ 及
+  // Greeks。
   std::vector<Real> t0_price_;
   std::vector<Real> t0_delta_;
   std::vector<Real> t0_gamma_;
@@ -313,13 +347,24 @@ private:
     return std::lerp(slice[k - 1], slice[k], weight);
   }
 
-  void validate_inputs(const Grid &grid, const Curve &rate,
-                       const Curve &dividend, const LocalVol &volatility,
+  template <typename Fn> static bool is_null_callable(const Fn &fn) noexcept {
+    if constexpr (requires { static_cast<bool>(fn); }) {
+      return !static_cast<bool>(fn);
+    } else {
+      return false;
+    }
+  }
+
+  template <Curve<Real> RateCurve, Curve<Real> DivCurve,
+            LocalVol<Real> VolModel>
+  void validate_inputs(const Grid &grid, const RateCurve &rate,
+                       const DivCurve &dividend, const VolModel &volatility,
                        const std::vector<Real> &extra_dates) {
     constexpr Real inf = std::numeric_limits<Real>::infinity();
 
-    if (observations_.empty() || !std::isfinite(valuation_time_) || !rate ||
-        !dividend || !volatility ||
+    if (observations_.empty() || !std::isfinite(valuation_time_) ||
+        is_null_callable(rate) || is_null_callable(dividend) ||
+        is_null_callable(volatility) ||
         !(grid.min_spot >= 0 && grid.max_spot > grid.min_spot &&
           std::isfinite(grid.max_spot) && grid.intervals >= 2 &&
           grid.intervals < std::numeric_limits<std::size_t>::max() &&
@@ -333,10 +378,12 @@ private:
         !(cont_.lower_barrier < cont_.upper_barrier) ||
         !std::isfinite(cont_.lower_slope) ||
         !std::isfinite(cont_.upper_slope) ||
-        (has_cont_lower_ && cont_.lower_intercept &&
-         !cont_.lower_intercept_deriv) ||
-        (has_cont_upper_ && cont_.upper_intercept &&
-         !cont_.upper_intercept_deriv)) {
+        (has_cont_lower_ &&
+         static_cast<bool>(cont_.lower_intercept) !=
+             static_cast<bool>(cont_.lower_intercept_deriv)) ||
+        (has_cont_upper_ &&
+         static_cast<bool>(cont_.upper_intercept) !=
+             static_cast<bool>(cont_.upper_intercept_deriv))) {
       throw std::invalid_argument("Invalid continuous barrier specification");
     }
 
@@ -566,8 +613,9 @@ private:
         for (std::size_t k = 1; k < cnt; ++k) {
           const Real target =
               std::lerp(f_anchors[p], f_anchors[p + 1], Real(k) / Real(cnt));
-          spots_[offset + k] = core::newton_bisection(
-              F, dF, target, seg_lo, seg_hi, spots_[offset + k - 1], tol);
+          spots_[offset + k] =
+              core::newton_bisection(F, dF, target, spots_[offset + k - 1],
+                                     seg_hi, spots_[offset + k - 1], tol);
         }
       }
 
@@ -598,20 +646,9 @@ private:
     times_.push_back(dates.front());
     std::vector<Real> step_thetas;
 
-    // 跳过与估值日重合的观察日（不需要在其左侧插入 Rannacher 半步）
-    std::size_t obs_ptr = 0;
-    while (obs_ptr < observations_.size() &&
-           observations_[obs_ptr].time <= dates.front()) {
-      ++obs_ptr;
-    }
-
     for (std::size_t m = 0; m + 1 < dates.size(); ++m) {
       const Real t_start = dates[m];
       const Real t_end = dates[m + 1];
-      const bool obs_at_end = obs_ptr < observations_.size() &&
-                              observations_[obs_ptr].time == t_end;
-      if (obs_at_end)
-        ++obs_ptr;
 
       const Real raw_steps =
           std::max(Real{1}, std::ceil((t_end - t_start) / max_time_step));
@@ -620,11 +657,8 @@ private:
         throw std::length_error("Too many time steps");
       const auto steps = static_cast<std::size_t>(raw_steps);
 
-      // 观察日右侧向左侧回推时，靠近 t_end 的最初 1~2 步替换为 Rannacher
-      // 隐式半步
-      const std::size_t ran_full =
-          obs_at_end ? std::min<std::size_t>(steps, 2) : 0;
-      const std::size_t cn_steps = steps - ran_full;
+      // 从每个关键日向左回推，最初的至多两个标准步各拆为两个隐式半步。
+      const std::size_t cn_steps = steps - std::min<std::size_t>(steps, 2);
 
       for (std::size_t k = 1; k <= steps; ++k) {
         const Real t_prev = times_.back();
@@ -729,110 +763,109 @@ private:
 
   /// 对活动切片上的光滑解 v(t, ·) 计算 Delta、Gamma、Theta 以及 Vega PDE 源项
   /// 连续障碍端点采用存活区三点二阶单侧差分 Delta 与 PDE 反解
-  /// Gamma，避免跨障碍污染
+  /// Gamma，避免跨障碍污染。r = r(t), carry = r(t) - q(t)
+  template <LocalVol<Real> VolModel>
   void compute_smooth_greeks(Real t, std::span<const Real> active_spots,
                              std::span<const Real> v,
                              std::span<const Real> lower,
                              std::span<const Real> upper, std::span<Real> delta,
                              std::span<Real> gamma, std::span<Real> theta,
-                             std::span<Real> vega_src, const Curve &rate,
-                             const Curve &dividend,
-                             const LocalVol &volatility) const {
+                             std::span<Real> vega_src, Real r, Real carry,
+                             const VolModel &volatility) const {
     const std::size_t m = active_spots.size();
-    const Real r = rate(t);
-    const Real carry = r - dividend(t);
-
-    for (std::size_t k = 0; k < m; ++k) {
+    const bool need_greeks = !delta.empty();
+    vega_src.front() = vega_src.back() = Real{0};
+    for (std::size_t k = 1; k + 1 < m; ++k) {
       const Real s = active_spots[k];
-      const Real mu = carry * s;
-
-      if (k == 0) {
-        if (has_cont_lower_) {
-          const Real h1 = active_spots[1] - active_spots[0];
-          const Real h2 = active_spots[2] - active_spots[1];
-          const Real h12 = h1 + h2;
-          const Real d = -((Real{2} * h1 + h2) / (h1 * h12)) * v[0] +
-                         (h12 / (h1 * h2)) * v[1] - (h1 / (h2 * h12)) * v[2];
-          const Real th = cont_.lower_intercept_deriv(t);
-          const Real vs = volatility(t, s) * s;
-          Real g = 0;
-          if (vs > Real{0}) {
-            g = Real{2} * (r * v[0] - th - mu * d) / (vs * vs);
-          } else {
-            g = (Real{2} / (h1 * h12)) * v[0] - (Real{2} / (h1 * h2)) * v[1] +
-                (Real{2} / (h2 * h12)) * v[2];
-          }
-          delta[0] = d;
-          gamma[0] = g;
-          theta[0] = th;
-          vega_src[0] = Real{0};
-        } else {
-          const Real d = (v[1] - v[0]) / (active_spots[1] - s);
-          delta[0] = d;
-          gamma[0] = Real{0};
-          theta[0] = r * v[0] - mu * d;
-          vega_src[0] = Real{0};
-        }
-      } else if (k == m - 1) {
-        if (has_cont_upper_) {
-          const Real h1 = active_spots[m - 1] - active_spots[m - 2];
-          const Real h2 = active_spots[m - 2] - active_spots[m - 3];
-          const Real h12 = h1 + h2;
-          const Real d = (h1 / (h2 * h12)) * v[m - 3] -
-                         (h12 / (h1 * h2)) * v[m - 2] +
-                         ((Real{2} * h1 + h2) / (h1 * h12)) * v[m - 1];
-          const Real th = cont_.upper_intercept_deriv(t);
-          const Real vs = volatility(t, s) * s;
-          Real g = 0;
-          if (vs > Real{0}) {
-            g = Real{2} * (r * v[m - 1] - th - mu * d) / (vs * vs);
-          } else {
-            g = (Real{2} / (h2 * h12)) * v[m - 3] -
-                (Real{2} / (h1 * h2)) * v[m - 2] +
-                (Real{2} / (h1 * h12)) * v[m - 1];
-          }
-          delta[m - 1] = d;
-          gamma[m - 1] = g;
-          theta[m - 1] = th;
-          vega_src[m - 1] = Real{0};
-        } else {
-          const Real d = (v[m - 1] - v[m - 2]) / (s - active_spots[m - 2]);
-          delta[m - 1] = d;
-          gamma[m - 1] = Real{0};
-          theta[m - 1] = r * v[m - 1] - mu * d;
-          vega_src[m - 1] = Real{0};
-        }
-      } else {
-        const Real hm = s - active_spots[k - 1];
-        const Real hp = active_spots[k + 1] - s;
-        const Real hsum = hm + hp;
-        const Real d = (-hp / (hm * hsum)) * v[k - 1] +
-                       ((hp - hm) / (hm * hp)) * v[k] +
-                       (hm / (hp * hsum)) * v[k + 1];
-        const Real g = (Real{2} / (hm * hsum)) * v[k - 1] -
-                       (Real{2} / (hm * hp)) * v[k] +
-                       (Real{2} / (hp * hsum)) * v[k + 1];
-        const Real vol = volatility(t, s);
-        const Real vs = vol * s;
-        delta[k] = d;
+      const Real hm = s - active_spots[k - 1];
+      const Real hp = active_spots[k + 1] - s;
+      const Real hsum = hm + hp;
+      const Real left_slope = (v[k] - v[k - 1]) / hm;
+      const Real right_slope = (v[k + 1] - v[k]) / hp;
+      const Real g = Real{2} * (right_slope - left_slope) / hsum;
+      const Real vol = volatility(t, s);
+      vega_src[k] = (vol * s) * s * g;
+      if (need_greeks) {
+        delta[k] = (hp * left_slope + hm * right_slope) / hsum;
         gamma[k] = g;
         // Theta = -M(t)V，复用价格回推的系数（含局部迎风切换）
         theta[k] = r * v[k] - lower[k - 1] * (v[k - 1] - v[k]) -
                    upper[k] * (v[k + 1] - v[k]);
-        vega_src[k] = vs * s * g;
+      }
+    }
+    if (!need_greeks)
+      return;
+
+    {
+      const Real s = active_spots.front();
+      const Real mu = carry * s;
+      if (has_cont_lower_) {
+        const Real h1 = active_spots[1] - active_spots[0];
+        const Real h2 = active_spots[2] - active_spots[1];
+        const Real h12 = h1 + h2;
+        const Real near_slope = (v[1] - v[0]) / h1;
+        const Real far_slope = (v[2] - v[1]) / h2;
+        const Real d = near_slope + (h1 / h12) * (near_slope - far_slope);
+        const Real th = cont_.lower_intercept_deriv(t);
+        const Real vol = volatility(t, s);
+        const Real vs = vol * s;
+        Real g = 0;
+        if (vs > Real{0}) {
+          g = Real{2} * (r * v[0] - th - mu * d) / (vs * vs);
+        } else {
+          g = (Real{2} / (h1 * h12)) * v[0] - (Real{2} / (h1 * h2)) * v[1] +
+              (Real{2} / (h2 * h12)) * v[2];
+        }
+        delta[0] = d;
+        gamma[0] = g;
+        theta[0] = th;
+      } else {
+        const Real d = (v[1] - v[0]) / (active_spots[1] - s);
+        delta[0] = d;
+        gamma[0] = Real{0};
+        theta[0] = r * v[0] - mu * d;
+      }
+    }
+    {
+      const Real s = active_spots.back();
+      const Real mu = carry * s;
+      if (has_cont_upper_) {
+        const Real h1 = active_spots[m - 1] - active_spots[m - 2];
+        const Real h2 = active_spots[m - 2] - active_spots[m - 3];
+        const Real h12 = h1 + h2;
+        const Real near_slope = (v[m - 1] - v[m - 2]) / h1;
+        const Real far_slope = (v[m - 2] - v[m - 3]) / h2;
+        const Real d = near_slope + (h1 / h12) * (near_slope - far_slope);
+        const Real th = cont_.upper_intercept_deriv(t);
+        const Real vol = volatility(t, s);
+        const Real vs = vol * s;
+        Real g = 0;
+        if (vs > Real{0}) {
+          g = Real{2} * (r * v[m - 1] - th - mu * d) / (vs * vs);
+        } else {
+          g = (Real{2} / (h2 * h12)) * v[m - 3] -
+              (Real{2} / (h1 * h2)) * v[m - 2] +
+              (Real{2} / (h1 * h12)) * v[m - 1];
+        }
+        delta[m - 1] = d;
+        gamma[m - 1] = g;
+        theta[m - 1] = th;
+      } else {
+        const Real d = (v[m - 1] - v[m - 2]) / (s - active_spots[m - 2]);
+        delta[m - 1] = d;
+        gamma[m - 1] = Real{0};
+        theta[m - 1] = r * v[m - 1] - mu * d;
       }
     }
   }
 
   /// 第 2 节：组装活动切片上时刻 t 的三对角空间离散矩阵 M(t)
   /// 漂移占优导致非对角元变负时局部切换为一阶迎风差分以保持单调性
-  void assemble(Real t, std::span<const Real> active_spots, const Curve &rate,
-                const Curve &dividend, const LocalVol &volatility,
-                std::span<Real> lower, std::span<Real> diag,
-                std::span<Real> upper) const {
+  template <LocalVol<Real> VolModel>
+  void assemble(Real t, std::span<const Real> active_spots, Real r, Real carry,
+                const VolModel &volatility, std::span<Real> lower,
+                std::span<Real> diag, std::span<Real> upper) const {
     const std::size_t m = active_spots.size();
-    const Real r = rate(t);
-    const Real carry = r - dividend(t);
 
     for (std::size_t k = 0; k < m; ++k) {
       const Real s = active_spots[k];
@@ -875,8 +908,10 @@ private:
   }
 
   /// 第 4 节：从 T_M 向 T_0 在活动切片上逐层回推，并填充全域价格与 Greek 曲面
-  void solve_pde(const std::vector<Real> &step_thetas, const Curve &rate,
-                 const Curve &dividend, const LocalVol &volatility) {
+  template <Curve<Real> RateCurve, Curve<Real> DivCurve,
+            LocalVol<Real> VolModel>
+  void solve_pde(const std::vector<Real> &step_thetas, const RateCurve &rate,
+                 const DivCurve &dividend, const VolModel &volatility) {
     const std::size_t nt = times_.size();
     const std::size_t ns = spots_.size();
     const std::size_t total = nt * ns;
@@ -885,11 +920,13 @@ private:
     const std::size_t m = hi - lo + 1;
     const std::span<const Real> active_spots(spots_.data() + lo, m);
 
-    prices_.assign(total, Real{0});
-    deltas_.assign(total, Real{0});
-    gammas_.assign(total, Real{0});
-    thetas_.assign(total, Real{0});
-    vegas_.assign(total, Real{0});
+    if (store_surfaces_) {
+      prices_.assign(total, Real{0});
+      deltas_.assign(total, Real{0});
+      gammas_.assign(total, Real{0});
+      thetas_.assign(total, Real{0});
+      vegas_.assign(total, Real{0});
+    }
 
     auto row_of = [&](std::vector<Real> &buf, std::size_t ti) {
       return std::span<Real>(buf.data() + ti * ns, ns);
@@ -919,7 +956,7 @@ private:
 
     // 1. 到期日 T_M（最后一行）：逐点记录终值与终值 Greeks
     std::size_t obs_idx = observations_.size() - 1;
-    {
+    if (store_surfaces_) {
       const auto &mat_obs = observations_[obs_idx];
       const Real t_mat = times_[nt - 1];
       auto p_row = row_of(prices_, nt - 1);
@@ -957,11 +994,13 @@ private:
     std::vector<Real> m_late_l(m - 1), m_late_d(m), m_late_u(m - 1);
     std::vector<Real> m_early_l(m - 1), m_early_d(m), m_early_u(m - 1);
     std::vector<Real> lhs_l(m - 1), lhs_d(m), lhs_u(m - 1);
+    core::TridiagonalLU<Real> solver;
+    bool warned_pivoted = false;
 
-    // gtsv 会原位覆写三对角数组，每次求解前均从 m_early_* 重新构造 I + scale *
-    // M^{n-1}， 并将连续障碍端点行置为 Dirichlet 单位行
-    auto solve_lhs = [&](Real scale, std::vector<Real> &rhs, Real left_bc,
-                         Real right_bc) {
+    // 每时间步仅分解一次 I + scale * M^{n-1}，Price 与 Vega 复用同一组 LU
+    // 因子
+    auto factorize_lhs = [&](Real t_early, Real dt, Real theta, Real r) {
+      const Real scale = -theta * dt;
       for (std::size_t k = 0; k + 1 < m; ++k) {
         lhs_l[k] = scale * m_early_l[k];
         lhs_u[k] = scale * m_early_u[k];
@@ -972,16 +1011,44 @@ private:
       if (has_cont_lower_) {
         lhs_d[0] = Real{1};
         lhs_u[0] = Real{0};
-        rhs[0] = left_bc;
       }
       if (has_cont_upper_) {
         lhs_l[m - 2] = Real{0};
         lhs_d[m - 1] = Real{1};
-        rhs[m - 1] = right_bc;
       }
 
-      if (core::gtsv<Real>(lhs_l, lhs_d, lhs_u, rhs) != 0)
+      // 迎风修正后，内部行的占优余量为 1 + θΔt r。两端直接检查组装后的系数。
+      const bool diag_dom = (Real{1} - scale * r > Real{0}) &&
+                            lhs_d.front() > std::abs(lhs_u.front()) &&
+                            lhs_d.back() > std::abs(lhs_l.back());
+
+      if (!diag_dom && !warned_pivoted) {
+        warned_pivoted = true;
+        // 空间矩阵的连续障碍端点系数为 0。全域占优要求 θΔt(2*outflow - r) < 1。
+        const Real outflow =
+            std::max({Real{0}, -m_early_u.front(), -m_early_l.back()});
+        const Real loss_rate = theta * (Real{2} * outflow - r);
+        const Real suggested_dt =
+            loss_rate > Real{0} ? std::min(dt, Real{1} / loss_rate) / Real{2}
+                                : dt / Real{2};
+        std::println(
+            stderr,
+            "[volaris] Strict diagonal dominance check failed at t={:.6g} "
+            "(dt={:.6g}, theta={:.2g}). Suggested dt at this time: {:.6g}.",
+            t_early, dt, theta, suggested_dt);
+      }
+
+      if (solver.factorize(lhs_l, lhs_d, lhs_u) != 0)
         throw std::runtime_error("Tridiagonal solve failed");
+    };
+
+    auto solve_with_bc = [&](std::vector<Real> &rhs, Real left_bc,
+                             Real right_bc) {
+      if (has_cont_lower_)
+        rhs[0] = left_bc;
+      if (has_cont_upper_)
+        rhs[m - 1] = right_bc;
+      solver.solve(rhs);
     };
 
     // PDE 初值对到期跳跃与折点做单元平均，并对连续障碍端点强制施加到期边界值
@@ -999,14 +1066,17 @@ private:
       const Real dt = t_late - t_early;
       const Real theta = step_thetas[i - 1];
 
-      assemble(t_early, active_spots, rate, dividend, volatility, m_early_l,
+      const Real r = rate(t_early);
+      const Real carry = r - static_cast<Real>(dividend(t_early));
+      assemble(t_early, active_spots, r, carry, volatility, m_early_l,
                m_early_d, m_early_u);
+      factorize_lhs(t_early, dt, theta, r);
 
       // 2.1 构造价格方程右端项并在活动切片上求解 V(t_early^+, ·)
       if (theta == Real{1}) {
         std::copy(pde_curr.begin(), pde_curr.end(), pde_next.begin());
       } else {
-        // 每个观察日（含到期日）的首个回推步都是隐式步，后续 CN
+        // 每个关键日的首个回推步都是隐式步，后续 CN
         // 步可复用上一步的矩阵与源项。
         const Real w_late = (Real{1} - theta) * dt;
         for (std::size_t k = 0; k < m; ++k) {
@@ -1026,26 +1096,29 @@ private:
           has_cont_upper_ ? cont_upper_payoff(t_early, active_spots.back())
                           : Real{0};
 
-      solve_lhs(-theta * dt, pde_next, price_left_bc, price_right_bc);
+      solve_with_bc(pde_next, price_left_bc, price_right_bc);
       pde_curr.swap(pde_next);
 
-      auto p_row = row_of(prices_, i - 1);
-      auto d_row = row_of(deltas_, i - 1);
-      auto g_row = row_of(gammas_, i - 1);
-      auto th_row = row_of(thetas_, i - 1);
-      auto v_row = row_of(vegas_, i - 1);
-
-      // 填充连续障碍外侧死区（含 b'(t)）
-      fill_dead_zones(t_early, p_row, d_row, th_row);
-
-      auto d_active = d_row.subspan(lo, m);
-      auto g_active = g_row.subspan(lo, m);
-      auto th_active = th_row.subspan(lo, m);
-
-      // 2.2 基于活动切片光滑解计算 Delta、Gamma、Theta 与本层 Vega 源项 f^{n-1}
+      // 2.2 基于活动切片光滑解计算 Greeks 与本层 Vega 源项 f^{n-1}
+      std::span<Real> d_active{}, g_active{}, th_active{};
+      if (store_surfaces_) {
+        auto d_row = row_of(deltas_, i - 1);
+        auto th_row = row_of(thetas_, i - 1);
+        fill_dead_zones(t_early, row_of(prices_, i - 1), d_row, th_row);
+        d_active = d_row.subspan(lo, m);
+        g_active = row_of(gammas_, i - 1).subspan(lo, m);
+        th_active = th_row.subspan(lo, m);
+      } else if (i == 1) {
+        t0_delta_.resize(m);
+        t0_gamma_.resize(m);
+        t0_theta_.resize(m);
+        d_active = t0_delta_;
+        g_active = t0_gamma_;
+        th_active = t0_theta_;
+      }
       compute_smooth_greeks(t_early, active_spots, pde_curr, m_early_l,
                             m_early_u, d_active, g_active, th_active, src_early,
-                            rate, dividend, volatility);
+                            r, carry, volatility);
 
       // 2.3 构造 Vega 方程右端项并在活动切片上求解 ν(t_early^+, ·)
       if (theta == Real{1}) {
@@ -1065,7 +1138,7 @@ private:
         }
       }
 
-      solve_lhs(-theta * dt, vega_next, Real{0}, Real{0});
+      solve_with_bc(vega_next, Real{0}, Real{0});
       vega_curr.swap(vega_next);
 
       // 两轮求解完成后滚动本步矩阵与源项至下一步 late 缓冲
@@ -1074,43 +1147,47 @@ private:
       m_late_u.swap(m_early_u);
       src_late.swap(src_early);
 
-      // 2.4 写入活动切片对外曲面；若 t_early 为中间离散观察日，按分段截断/叠加
+      // 2.4 写入对外曲面或 T_0 切片；若 t_early
+      // 为中间离散观察日，按分段截断/叠加
       // 现金流，并对内部态做单元平均以便继续回推
       if (obs_idx > 0 && t_early == observations_[obs_idx - 1].time) {
         --obs_idx;
         const auto &obs = observations_[obs_idx];
 
-        if (i == 1) {
-          t0_price_ = pde_curr;
-          t0_delta_.assign(d_active.begin(), d_active.end());
-          t0_gamma_.assign(g_active.begin(), g_active.end());
-          t0_theta_.assign(th_active.begin(), th_active.end());
-          t0_vega_ = vega_curr;
-        }
+        if (store_surfaces_) {
+          auto p_row = row_of(prices_, i - 1);
+          auto v_row = row_of(vegas_, i - 1);
+          if (i == 1) {
+            // 曲面将写入观察日现金流；标量查询需要观察后的光滑切片。
+            t0_delta_.assign(d_active.begin(), d_active.end());
+            t0_gamma_.assign(g_active.begin(), g_active.end());
+            t0_theta_.assign(th_active.begin(), th_active.end());
+          }
 
-        auto node_seg = obs.segments.data();
-        for (std::size_t k = 0; k < m; ++k) {
-          const std::size_t j = lo + k;
-          const Real s = active_spots[k];
-          const bool is_cont_bnd =
-              (has_cont_lower_ && k == 0) || (has_cont_upper_ && k == m - 1);
+          auto node_seg = obs.segments.data();
+          for (std::size_t k = 0; k < m; ++k) {
+            const std::size_t j = lo + k;
+            const Real s = active_spots[k];
+            const bool is_cont_bnd =
+                (has_cont_lower_ && k == 0) || (has_cont_upper_ && k == m - 1);
 
-          if (is_cont_bnd) {
-            p_row[j] = pde_curr[k];
-            v_row[j] = Real{0};
-          } else {
-            const auto &seg = advance_segment(node_seg, s);
-            const Real cash = std::fma(s, seg.slope, seg.intercept);
-            if (seg.continues) {
-              p_row[j] = pde_curr[k] + cash;
-              d_row[j] += seg.slope;
-              v_row[j] = vega_curr[k];
-            } else {
-              p_row[j] = cash;
-              d_row[j] = seg.slope;
-              g_row[j] = Real{0};
-              th_row[j] = Real{0};
+            if (is_cont_bnd) {
+              p_row[j] = pde_curr[k];
               v_row[j] = Real{0};
+            } else {
+              const auto &seg = advance_segment(node_seg, s);
+              const Real cash = std::fma(s, seg.slope, seg.intercept);
+              if (seg.continues) {
+                p_row[j] = pde_curr[k] + cash;
+                d_active[k] += seg.slope;
+                v_row[j] = vega_curr[k];
+              } else {
+                p_row[j] = cash;
+                d_active[k] = seg.slope;
+                g_active[k] = Real{0};
+                th_active[k] = Real{0};
+                v_row[j] = Real{0};
+              }
             }
           }
         }
@@ -1130,11 +1207,18 @@ private:
           if (has_cont_upper_)
             vega_curr.back() = Real{0};
         }
-      } else {
+      } else if (store_surfaces_) {
+        auto p_row = row_of(prices_, i - 1);
+        auto v_row = row_of(vegas_, i - 1);
         std::copy(pde_curr.begin(), pde_curr.end(),
                   p_row.begin() + static_cast<std::ptrdiff_t>(lo));
         std::copy(vega_curr.begin(), vega_curr.end(),
                   v_row.begin() + static_cast<std::ptrdiff_t>(lo));
+      }
+      if (i == 1 &&
+          (!store_surfaces_ || observations_.front().time == t_early)) {
+        t0_price_ = std::move(pde_curr);
+        t0_vega_ = std::move(vega_curr);
       }
     }
   }

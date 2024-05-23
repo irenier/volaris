@@ -68,4 +68,5 @@ Testing/
 .cache/
 
 julia/
+python/
 docs/
