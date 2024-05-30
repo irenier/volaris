@@ -1,5 +1,4 @@
-
-#include "volaris/products/phoenix.hpp"
+#include "volaris/volaris.hpp"
 #include <chrono>
 #include <print>
 #include <string>
@@ -43,7 +42,7 @@ int main(int argc, char **argv) {
       .min_spot = 0.0,
       .max_spot = 2.0,
       .intervals = 10000,
-      .center_width = 1e-5,
+      .center_width = 1e-2,
       .max_time_step = 1.0 / 1000.0,
   };
 
