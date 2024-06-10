@@ -22,7 +22,8 @@ inline Real european_put_price(Real S, Real K, Real r, Real Sigma, Real T) {
          S * core::normal_cdf(-d1);
 }
 
-/// 欧式香草期权。价格、执行价、网格与 volatility(t, S) 使用统一价格单位（不要求归一化）。
+/// 欧式香草期权。价格、执行价、网格与 volatility(t, S)
+/// 使用统一价格单位（不要求归一化）。
 template <std::floating_point Real = double>
 class Vanilla : public BarrierProduct<Real> {
 public:
@@ -32,7 +33,8 @@ public:
     bool is_call{true}; // true: 看涨，false: 看跌
   };
 
-  /// valuation_time 与到期日使用同一起息日。volatility(t, S) 接收与网格同单位的标的现价。
+  /// valuation_time 与到期日使用同一起息日。volatility(t, S)
+  /// 接收与网格同单位的标的现价。
   template <engine::Curve<Real> RateCurve, engine::Curve<Real> DivCurve,
             engine::LocalVol<Real> VolModel>
   Vanilla(Real valuation_time, const Terms &terms,
@@ -182,7 +184,8 @@ public:
     }
   };
 
-  /// valuation_time 与到期日使用同一起息日。volatility(t, S) 接收与网格同单位的标的现价。
+  /// valuation_time 与到期日使用同一起息日。volatility(t, S)
+  /// 接收与网格同单位的标的现价。
   template <engine::Curve<Real> RateCurve, engine::Curve<Real> DivCurve,
             engine::LocalVol<Real> VolModel>
   VanillaPortfolio(Real valuation_time, const Terms &terms,

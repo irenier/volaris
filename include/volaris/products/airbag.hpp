@@ -4,7 +4,8 @@
 
 namespace volaris::products {
 
-/// 气囊。价格、执行价、障碍、网格与 volatility(t, S) 使用统一价格单位（不要求归一化）。
+/// 气囊。价格、执行价、障碍、网格与 volatility(t, S)
+/// 使用统一价格单位（不要求归一化）。
 template <std::floating_point Real = double>
 class Airbag : public BarrierProduct<Real> {
 public:
@@ -20,7 +21,8 @@ public:
     bool already_knocked_in{false}; // 估值日观察前的历史敲入状态
   };
 
-  /// valuation_time 与观察日使用同一起息日。volatility(t, S) 接收与网格同单位的标的现价。
+  /// valuation_time 与观察日使用同一起息日。volatility(t, S)
+  /// 接收与网格同单位的标的现价。
   template <engine::Curve<Real> RateCurve, engine::Curve<Real> DivCurve,
             engine::LocalVol<Real> VolModel>
   Airbag(Real valuation_time, const Terms &terms,

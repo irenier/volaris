@@ -6,7 +6,8 @@
 namespace volaris::products {
 
 /// 逐期结算型累计期权（累购 AQ / 累沽 DQ）。
-/// 价格、执行价、障碍、网格与 volatility(t, S) 使用统一价格单位（不要求归一化）。
+/// 价格、执行价、障碍、网格与 volatility(t, S)
+/// 使用统一价格单位（不要求归一化）。
 template <std::floating_point Real = double>
 class Accumulator : public BarrierProduct<Real> {
 public:
@@ -15,14 +16,15 @@ public:
     // 锁定期内只交割不敲出时，将对应日期放入 time_yield 而不放入 time_out。
     std::vector<Real> time_out, time_yield;
     Real time_settle{};
-    Real K{};     // 执行价
-    Real B_out{}; // 敲出障碍（累购要求 K < B_out，累沽要求 B_out < K）
-    Real G{2};    // 亏损侧杠杆倍数（盈利侧为 1，要求 G >= 0）
-    bool is_call{true};        // true: 累购（向上敲出），false: 累沽（向下敲出）
+    Real K{};           // 执行价
+    Real B_out{};       // 敲出障碍（累购要求 K < B_out，累沽要求 B_out < K）
+    Real G{2};          // 亏损侧杠杆倍数（盈利侧为 1，要求 G >= 0）
+    bool is_call{true}; // true: 累购（向上敲出），false: 累沽（向下敲出）
     bool overlap_settle{true}; // 敲出与交割重合日触发敲出时，当日是否仍交割
   };
 
-  /// valuation_time 与观察日使用同一起息日。volatility(t, S) 接收与网格同单位的标的现价。
+  /// valuation_time 与观察日使用同一起息日。volatility(t, S)
+  /// 接收与网格同单位的标的现价。
   template <engine::Curve<Real> RateCurve, engine::Curve<Real> DivCurve,
             engine::LocalVol<Real> VolModel>
   Accumulator(Real valuation_time, const Terms &terms,
@@ -70,7 +72,8 @@ public:
       std::vector<typename PDE::Segment> segments;
       if (terms.is_call) {
         if (checks_out && checks_yield) {
-          // 累购重合日：S < K 交割 G 份，K <= S < B_out 交割 1 份，S >= B_out 敲出。
+          // 累购重合日：S < K 交割 G 份，K <= S < B_out 交割 1 份，S >= B_out
+          // 敲出。
           segments = {
               {.upper_bound = K,
                .include_upper = false,
@@ -101,18 +104,18 @@ public:
         }
       } else {
         if (checks_out && checks_yield) {
-          // 累沽重合日：S <= B_out 敲出，B_out < S <= K 交割 1 份，S > K 交割 G 份。
-          segments = {
-              terms.overlap_settle
-                  ? typename PDE::Segment{.upper_bound = B_out,
-                                          .slope = Real{-1},
-                                          .intercept = K}
-                  : typename PDE::Segment{.upper_bound = B_out},
-              {.upper_bound = K,
-               .continues = true,
-               .slope = Real{-1},
-               .intercept = K},
-              {.continues = true, .slope = -G, .intercept = G * K}};
+          // 累沽重合日：S <= B_out 敲出，B_out < S <= K 交割 1 份，S > K 交割 G
+          // 份。
+          segments = {terms.overlap_settle
+                          ? typename PDE::Segment{.upper_bound = B_out,
+                                                  .slope = Real{-1},
+                                                  .intercept = K}
+                          : typename PDE::Segment{.upper_bound = B_out},
+                      {.upper_bound = K,
+                       .continues = true,
+                       .slope = Real{-1},
+                       .intercept = K},
+                      {.continues = true, .slope = -G, .intercept = G * K}};
         } else if (checks_yield) {
           // 仅交割（例如锁定期内）：S <= K 交割 1 份，S > K 交割 G 份。
           segments = {{.upper_bound = K,

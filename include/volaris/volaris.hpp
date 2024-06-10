@@ -7,5 +7,6 @@
 #include "volaris/products/accumulator.hpp"
 #include "volaris/products/airbag.hpp"
 #include "volaris/products/phoenix.hpp"
+#include "volaris/products/sharkfin.hpp"
 #include "volaris/products/snowball.hpp"
 #include "volaris/products/vanilla.hpp"
