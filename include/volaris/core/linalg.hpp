@@ -40,6 +40,7 @@ public:
     // 若后续内存分配抛出异常，solve() 将拒绝求解。
     info_ = -4;
     n_ = n;
+    any_swapped_ = false;
 
     // 空矩阵
     if (n == 0) {
@@ -53,22 +54,24 @@ public:
       return info_;
     }
 
-    // 初始化分解数组
+    // 初始化分解数组（swapped_ 与 du2_ 仅在首次发生行交换时按需初始化）
     d_.assign(d.begin(), d.end());
 
     if (n > 1) {
       dl_.assign(dl.begin(), dl.begin() + static_cast<std::ptrdiff_t>(n - 1));
-
       du_.assign(du.begin(), du.begin() + static_cast<std::ptrdiff_t>(n - 1));
-
-      swapped_.assign(n - 1, 0);
     } else {
       dl_.clear();
       du_.clear();
-      swapped_.clear();
     }
 
-    du2_.assign(n > 2 ? n - 2 : 0, Real{0});
+    auto ensure_pivot_buffers = [&]() {
+      if (!any_swapped_) {
+        swapped_.assign(n - 1, 0);
+        du2_.assign(n > 2 ? n - 2 : 0, Real{0});
+        any_swapped_ = true;
+      }
+    };
 
     // 主消元循环: i = 0 .. n - 3
     for (std::size_t i = 0; i + 2 < n; ++i) {
@@ -82,6 +85,7 @@ public:
         }
       } else {
         // 交换第 i 行与第 i + 1 行并执行消元
+        ensure_pivot_buffers();
         const Real fact = d_[i] / dl_[i];
 
         d_[i] = dl_[i];
@@ -113,6 +117,7 @@ public:
         }
       } else {
         // 交换最后两行并执行消元
+        ensure_pivot_buffers();
         const Real fact = d_[i] / dl_[i];
 
         d_[i] = dl_[i];
@@ -134,11 +139,21 @@ public:
     for (std::size_t i = 0; i < n; ++i) {
       if (d_[i] == Real{0}) {
         info_ = static_cast<int>(i + 1);
-        break;
+        return info_;
       }
     }
 
-    return info_;
+    // 确认非奇异后原地预存主元倒数，将除法从每次 solve() 提前到 factorize()。
+    // 无行交换时顺带将 du_[i] 归一化为 du_[i] / d_[i]，使回代关键路径缩至单条
+    // FMA。
+    for (std::size_t i = 0; i < n; ++i)
+      d_[i] = Real{1} / d_[i];
+    if (!any_swapped_) {
+      for (std::size_t i = 0; i + 1 < n; ++i)
+        du_[i] *= d_[i];
+    }
+
+    return 0;
   }
 
   /// 求解单右端项方程组 A * x = b，结果原地写回 b。
@@ -161,6 +176,24 @@ public:
     if (n_ == 0)
       return 0;
 
+    if (!any_swapped_) {
+      // 无行交换时仅需双对角前代和回代（d_ 已存倒数，du_ 已按 d_ 归一化）。
+      Real prev = b[0];
+      for (std::size_t i = 0; i + 1 < n_; ++i) {
+        prev = std::fma(-dl_[i], prev, b[i + 1]);
+        b[i + 1] = prev;
+      }
+
+      Real next = b[n_ - 1] * d_[n_ - 1];
+      b[n_ - 1] = next;
+      for (std::size_t i = n_ - 1; i > 0;) {
+        --i;
+        next = std::fma(-du_[i], next, b[i] * d_[i]);
+        b[i] = next;
+      }
+      return 0;
+    }
+
     // 前向求解: L * y = b
     // L 为置换矩阵与单位下双对角矩阵的乘积。
     // 逐步执行相邻行交换及前向消元。
@@ -175,18 +208,18 @@ public:
       }
     }
 
-    // 后向回代: U * x = y
-    b[n_ - 1] /= d_[n_ - 1];
+    // 后向回代: U * x = y（d_ 已存储主元倒数）
+    b[n_ - 1] *= d_[n_ - 1];
 
     if (n_ > 1) {
-      b[n_ - 2] = (b[n_ - 2] - du_[n_ - 2] * b[n_ - 1]) / d_[n_ - 2];
+      b[n_ - 2] = std::fma(-du_[n_ - 2], b[n_ - 1], b[n_ - 2]) * d_[n_ - 2];
     }
 
     if (n_ > 2) {
       for (std::size_t i = n_ - 2; i > 0;) {
         --i;
 
-        b[i] = (b[i] - du_[i] * b[i + 1] - du2_[i] * b[i + 2]) / d_[i];
+        b[i] = (b[i] - du_[i] * b[i + 1] - du2_[i] * b[i + 2]) * d_[i];
       }
     }
 
@@ -208,6 +241,7 @@ public:
 private:
   std::size_t n_ = 0;
   int info_ = 0;
+  bool any_swapped_ = false;
 
   std::vector<Real> dl_;
   std::vector<Real> d_;
