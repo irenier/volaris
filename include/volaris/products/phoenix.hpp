@@ -158,7 +158,8 @@ public:
                                     {.intercept = 0}}});
         }
       }
-      // 到期：S <= B_in 或 S >= 1 均为 0；(B_in, 1] 内支付 p_in * (1 - S)。
+      // 到期：S <= B_in 或 S > 1 均为 0；(B_in, 1] 内支付 p_in * (1 - S)（S = 1
+      // 处为 0）。
       observations1.push_back({T,
                                {{.upper_bound = B_in, .intercept = 0},
                                 {.upper_bound = Real{1},

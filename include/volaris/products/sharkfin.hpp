@@ -17,8 +17,8 @@ public:
     std::vector<Real> time_out;
     Real time_settle{};
     Real B_lower{-std::numeric_limits<Real>::infinity()}; // 向下敲出障碍
-    Real K_lower{};                                       // 执行价（亏损侧）
-    Real K_upper{};                                       // 执行价（盈利侧）
+    Real K_lower{};                                       // 执行价（看跌侧）
+    Real K_upper{};                                       // 执行价（看涨侧）
     Real B_upper{std::numeric_limits<Real>::infinity()};  // 向上敲出障碍
     Real c_L{};  // 向下敲出年化票息（敲出时刻 t 支付 c_L * t）
     Real c_U{};  // 向上敲出年化票息（敲出时刻 t 支付 c_U * t）

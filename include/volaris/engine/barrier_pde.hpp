@@ -216,7 +216,7 @@ public:
 
   /// Delta 曲面（∂V/∂S），形状为 [times().size(), spots().size()]；未开启
   /// store_surfaces 时为空
-  /// 死区与离散结算区为对应支付斜率，连续障碍端点为存活区单侧极限
+  /// 死区、离散结算区与到期日为对应支付斜率，其余时刻连续障碍端点为存活区单侧极限
   SurfaceView<Real> delta_surface() const noexcept {
     return deltas_.empty() ? SurfaceView<Real>{}
                            : SurfaceView<Real>(deltas_.data(), times_.size(),
@@ -242,8 +242,8 @@ public:
   }
 
   /// Vega 曲面（∂V/∂σ，平行平移），形状为 [times().size(),
-  /// spots().size()]；未开启 store_surfaces 时为空 通过伴随非齐次 PDE
-  /// 同步回推得到，连续/离散结算区与到期日为 0
+  /// spots().size()]；未开启 store_surfaces 时为空 通过对定价 PDE
+  /// 求导得到的非齐次敏感度 PDE 同步回推得到，连续/离散结算区与到期日为 0
   SurfaceView<Real> vega_surface() const noexcept {
     return vegas_.empty()
                ? SurfaceView<Real>{}
@@ -280,7 +280,7 @@ private:
     return (v - u) * std::fma(std::midpoint(u, v), slope, intercept);
   }
 
-  // 判断给定标的价格 s 是否落在某个分段之前
+  // 判断分段 seg 是否结束于给定标的价格 s 之前（即 s 落在该分段之后）
   static bool ends_before(const Segment &seg, Real s) noexcept {
     return seg.include_upper ? seg.upper_bound < s : seg.upper_bound <= s;
   }
@@ -536,20 +536,27 @@ private:
     };
 
     std::vector<Real> f_anchors(anchors.size());
-    for (std::size_t p = 0; p < anchors.size(); ++p)
+    for (std::size_t p = 0; p < anchors.size(); ++p) {
       f_anchors[p] = F(anchors[p]);
+      if (!std::isfinite(f_anchors[p]) ||
+          (p > 0 && !(f_anchors[p] > f_anchors[p - 1])))
+        throw std::invalid_argument("Price grid collapsed at this precision");
+    }
+
+    const Real total_f = f_anchors.back() - f_anchors.front();
+    if (!std::isfinite(total_f) || !(total_f > Real{0}))
+      throw std::invalid_argument("Price grid collapsed at this precision");
 
     // 4. 按 F 空间跨度比例分配各子段区间数（最大余数法，每段至少 2 区间）
     std::vector<std::size_t> seg_counts(num_segs, 2);
     if (num_segs == 1) {
       seg_counts[0] = grid.intervals;
     } else {
-      const Real total_f = f_anchors.back() - f_anchors.front();
       std::vector<Real> exact(num_segs);
       std::size_t used = 0;
       for (std::size_t p = 0; p < num_segs; ++p) {
         exact[p] =
-            Real(grid.intervals) * (f_anchors[p + 1] - f_anchors[p]) / total_f;
+            (f_anchors[p + 1] - f_anchors[p]) / total_f * Real(grid.intervals);
         seg_counts[p] = std::max<std::size_t>(
             2, static_cast<std::size_t>(std::floor(exact[p])));
         used += seg_counts[p];
@@ -591,8 +598,6 @@ private:
 
     constexpr int digits =
         static_cast<int>(0.6 * std::numeric_limits<Real>::digits);
-    const Real tol =
-        std::ldexp(Real{1}, -digits) * (grid.max_spot - grid.min_spot);
 
     std::size_t offset = 0;
     for (std::size_t p = 0; p < num_segs; ++p) {
@@ -610,6 +615,8 @@ private:
         for (std::size_t k = 1; k < cnt; ++k)
           spots_[offset + k] = std::lerp(seg_lo, seg_hi, Real(k) / Real(cnt));
       } else {
+        const Real tol = std::ldexp(Real{1}, -digits) *
+                         ((f_anchors[p + 1] - f_anchors[p]) / Real(cnt));
         for (std::size_t k = 1; k < cnt; ++k) {
           const Real target =
               std::lerp(f_anchors[p], f_anchors[p + 1], Real(k) / Real(cnt));
@@ -670,7 +677,7 @@ private:
 
         const bool implicit = k > cn_steps;
 
-        // 若为隐式步，则多加半个隐式步
+        // 若为隐式步，则拆分为两个隐式半步
         if (implicit) {
           // 若两端之间没有可表示的中点，保留一个完整隐式步
           const Real mid = std::midpoint(t_prev, t_k);
