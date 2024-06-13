@@ -41,7 +41,8 @@ public:
       throw std::invalid_argument("Invalid snowball terms");
 
     // 两条腿共用空间加密中心，以便逐点相加。
-    grid.extra_centers.insert(grid.extra_centers.end(), {B_in, Real{1}, B_out});
+    grid.extra_centers.insert(grid.extra_centers.cend(),
+                              {B_in, Real{1}, B_out});
     const auto in_dates =
         this->normalize_schedule(terms.time_in, valuation_time, T);
     const auto out_dates =
@@ -71,8 +72,8 @@ public:
                               {.intercept = terms.margin + terms.c_out * T}}});
     // 敲入日也纳入第一腿的时间网格，使两条腿的半步节点一致。
     auto first_leg_dates = extra_dates;
-    first_leg_dates.insert(first_leg_dates.end(), in_dates.begin(),
-                           in_dates.end());
+    first_leg_dates.insert(first_leg_dates.cend(), in_dates.cbegin(),
+                           in_dates.cend());
     this->legs_.emplace_back(
         valuation_time, std::move(observations0), no_continuous_barrier, grid,
         rate, dividend, volatility, std::move(first_leg_dates), store_surfaces);
@@ -80,15 +81,15 @@ public:
     // 第二腿：未敲入补偿。历史已敲入时本腿价值恒为 0。
     if (!terms.already_knocked_in) {
       std::vector<Real> dates;
-      std::set_union(in_dates.begin(), in_dates.end(), out_dates.begin(),
-                     out_dates.end(), std::back_inserter(dates));
+      std::set_union(in_dates.cbegin(), in_dates.cend(), out_dates.cbegin(),
+                     out_dates.cend(), std::back_inserter(dates));
       std::vector<typename PDE::Observation> observations1;
       observations1.reserve(dates.size() + 1);
       for (Real t : dates) {
         const bool checks_in =
-            std::binary_search(in_dates.begin(), in_dates.end(), t);
+            std::binary_search(in_dates.cbegin(), in_dates.cend(), t);
         const bool checks_out =
-            std::binary_search(out_dates.begin(), out_dates.end(), t);
+            std::binary_search(out_dates.cbegin(), out_dates.cend(), t);
         if (checks_in && checks_out) {
           // 同日观察：仅 B_in < S < B_out 存续。
           observations1.push_back({t,

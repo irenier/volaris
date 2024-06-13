@@ -56,8 +56,8 @@ public:
         this->normalize_schedule(terms.time_yield, valuation_time, T);
 
     std::vector<Real> dates;
-    std::set_union(out_dates.begin(), out_dates.end(), yield_dates.begin(),
-                   yield_dates.end(), std::back_inserter(dates));
+    std::set_union(out_dates.cbegin(), out_dates.cend(), yield_dates.cbegin(),
+                   yield_dates.cend(), std::back_inserter(dates));
 
     using PDE = engine::BarrierPDE<Real>;
     const typename PDE::ContinuousBarrier no_continuous_barrier{};
@@ -66,9 +66,9 @@ public:
 
     for (Real t : dates) {
       const bool checks_out =
-          std::binary_search(out_dates.begin(), out_dates.end(), t);
+          std::binary_search(out_dates.cbegin(), out_dates.cend(), t);
       const bool checks_yield =
-          std::binary_search(yield_dates.begin(), yield_dates.end(), t);
+          std::binary_search(yield_dates.cbegin(), yield_dates.cend(), t);
       std::vector<typename PDE::Segment> segments;
       if (terms.is_call) {
         if (checks_out && checks_yield) {

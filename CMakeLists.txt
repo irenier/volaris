@@ -73,3 +73,8 @@ foreach(SOURCE ${SOURCES})
     add_executable(${NAME} ${SOURCE})
     target_link_libraries(${NAME} PRIVATE volaris)
 endforeach()
+
+include(CTest)
+if(BUILD_TESTING)
+    add_subdirectory(tests)
+endif()

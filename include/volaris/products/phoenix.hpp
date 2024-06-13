@@ -49,7 +49,8 @@ public:
       throw std::invalid_argument("Invalid Phoenix terms");
 
     // 两条腿共用空间加密中心，以便逐点相加。
-    grid.extra_centers.insert(grid.extra_centers.end(), {B_in, Real{1}, B_out});
+    grid.extra_centers.insert(grid.extra_centers.cend(),
+                              {B_in, Real{1}, B_out});
     if (has_yield_barrier)
       grid.extra_centers.push_back(B_yield);
 
@@ -66,15 +67,15 @@ public:
 
     // 第一腿：已敲入状态（本金、敲入损失、每期固定派息与敲出兑付）。
     std::vector<Real> leg0_dates;
-    std::set_union(out_dates.begin(), out_dates.end(), yield_dates.begin(),
-                   yield_dates.end(), std::back_inserter(leg0_dates));
+    std::set_union(out_dates.cbegin(), out_dates.cend(), yield_dates.cbegin(),
+                   yield_dates.cend(), std::back_inserter(leg0_dates));
     std::vector<typename PDE::Observation> observations0;
     observations0.reserve(leg0_dates.size() + 1);
     for (Real t : leg0_dates) {
       const bool checks_out =
-          std::binary_search(out_dates.begin(), out_dates.end(), t);
+          std::binary_search(out_dates.cbegin(), out_dates.cend(), t);
       const bool checks_yield =
-          std::binary_search(yield_dates.begin(), yield_dates.end(), t);
+          std::binary_search(yield_dates.cbegin(), yield_dates.cend(), t);
       std::vector<typename PDE::Segment> segments;
       if (checks_out && checks_yield) {
         if (has_yield_barrier)
@@ -117,8 +118,8 @@ public:
 
     // 敲入日也纳入第一腿的时间网格，使两条腿的半步节点一致。
     auto first_leg_dates = extra_dates;
-    first_leg_dates.insert(first_leg_dates.end(), in_dates.begin(),
-                           in_dates.end());
+    first_leg_dates.insert(first_leg_dates.cend(), in_dates.cbegin(),
+                           in_dates.cend());
     this->legs_.emplace_back(
         valuation_time, std::move(observations0), no_continuous_barrier, grid,
         rate, dividend, volatility, std::move(first_leg_dates), store_surfaces);
@@ -127,15 +128,15 @@ public:
     // 历史已敲入时本腿价值恒为 0。
     if (!terms.already_knocked_in) {
       std::vector<Real> dates;
-      std::set_union(in_dates.begin(), in_dates.end(), out_dates.begin(),
-                     out_dates.end(), std::back_inserter(dates));
+      std::set_union(in_dates.cbegin(), in_dates.cend(), out_dates.cbegin(),
+                     out_dates.cend(), std::back_inserter(dates));
       std::vector<typename PDE::Observation> observations1;
       observations1.reserve(dates.size() + 1);
       for (Real t : dates) {
         const bool checks_in =
-            std::binary_search(in_dates.begin(), in_dates.end(), t);
+            std::binary_search(in_dates.cbegin(), in_dates.cend(), t);
         const bool checks_out =
-            std::binary_search(out_dates.begin(), out_dates.end(), t);
+            std::binary_search(out_dates.cbegin(), out_dates.cend(), t);
         if (checks_in && checks_out) {
           // 同日观察：仅 B_in < S < B_out 存续。
           observations1.push_back({t,
@@ -168,8 +169,8 @@ public:
                                 {.intercept = 0}}});
       // 派息日也纳入第二腿的时间网格，使两条腿的半步节点一致。
       auto second_leg_dates = std::move(extra_dates);
-      second_leg_dates.insert(second_leg_dates.end(), yield_dates.begin(),
-                              yield_dates.end());
+      second_leg_dates.insert(second_leg_dates.cend(), yield_dates.cbegin(),
+                              yield_dates.cend());
       this->legs_.emplace_back(valuation_time, std::move(observations1),
                                no_continuous_barrier, grid, rate, dividend,
                                volatility, std::move(second_leg_dates),

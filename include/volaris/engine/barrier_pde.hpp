@@ -286,7 +286,7 @@ private:
   }
 
   static const Segment &find_segment(const Observation &obs, Real s) noexcept {
-    return *std::lower_bound(obs.segments.begin(), obs.segments.end(), s,
+    return *std::lower_bound(obs.segments.cbegin(), obs.segments.cend(), s,
                              ends_before);
   }
 
@@ -336,9 +336,11 @@ private:
             ? std::span<const Real>(t0_active_override)
             : std::span<const Real>(surface_buf.data() + active_low_, m);
 
-    auto begin = spots_.begin() + static_cast<std::ptrdiff_t>(active_low_);
-    auto end = spots_.begin() + static_cast<std::ptrdiff_t>(active_high_ + 1);
-    auto it = std::lower_bound(begin, end, spot);
+    const auto begin =
+        spots_.cbegin() + static_cast<std::ptrdiff_t>(active_low_);
+    const auto end =
+        spots_.cbegin() + static_cast<std::ptrdiff_t>(active_high_ + 1);
+    const auto it = std::lower_bound(begin, end, spot);
     const auto k = static_cast<std::size_t>(it - begin);
     if (*it == spot)
       return slice[k];
@@ -491,7 +493,7 @@ private:
         throw std::invalid_argument(
             "Grid center must lie strictly inside grid");
     }
-    centers.insert(centers.end(), pins.begin(), pins.end());
+    centers.insert(centers.cend(), pins.cbegin(), pins.cend());
     for (const auto &o : observations_) {
       for (std::size_t idx = 0; idx + 1 < o.segments.size(); ++idx) {
         const auto &left_seg = o.segments[idx];
@@ -510,7 +512,7 @@ private:
     std::vector<Real> anchors;
     anchors.reserve(pins.size() + 2);
     anchors.push_back(grid.min_spot);
-    anchors.insert(anchors.end(), pins.begin(), pins.end());
+    anchors.insert(anchors.cend(), pins.cbegin(), pins.cend());
     anchors.push_back(grid.max_spot);
 
     const std::size_t num_segs = anchors.size() - 1;
@@ -633,8 +635,8 @@ private:
     if (has_cont_upper_ && anchors.back() == cont_.upper_barrier)
       active_high_ = grid.intervals;
 
-    if (std::adjacent_find(spots_.begin(), spots_.end(),
-                           std::greater_equal<Real>{}) != spots_.end())
+    if (std::adjacent_find(spots_.cbegin(), spots_.cend(),
+                           std::greater_equal<Real>{}) != spots_.cend())
       throw std::invalid_argument("Price grid collapsed at this precision");
   }
 
@@ -1081,7 +1083,7 @@ private:
 
       // 2.1 构造价格方程右端项并在活动切片上求解 V(t_early^+, ·)
       if (theta == Real{1}) {
-        std::copy(pde_curr.begin(), pde_curr.end(), pde_next.begin());
+        std::copy(pde_curr.cbegin(), pde_curr.cend(), pde_next.begin());
       } else {
         // 每个关键日的首个回推步都是隐式步，后续 CN
         // 步可复用上一步的矩阵与源项。
@@ -1217,9 +1219,9 @@ private:
       } else if (store_surfaces_) {
         auto p_row = row_of(prices_, i - 1);
         auto v_row = row_of(vegas_, i - 1);
-        std::copy(pde_curr.begin(), pde_curr.end(),
+        std::copy(pde_curr.cbegin(), pde_curr.cend(),
                   p_row.begin() + static_cast<std::ptrdiff_t>(lo));
-        std::copy(vega_curr.begin(), vega_curr.end(),
+        std::copy(vega_curr.cbegin(), vega_curr.cend(),
                   v_row.begin() + static_cast<std::ptrdiff_t>(lo));
       }
       if (i == 1 &&

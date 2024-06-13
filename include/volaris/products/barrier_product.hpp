@@ -121,8 +121,8 @@ protected:
         throw std::invalid_argument("Observation outside contract term");
     std::sort(dates.begin(), dates.end());
     dates.erase(std::unique(dates.begin(), dates.end()), dates.end());
-    dates.erase(dates.begin(),
-                std::lower_bound(dates.begin(), dates.end(), valuation_time));
+    dates.erase(dates.cbegin(),
+                std::lower_bound(dates.cbegin(), dates.cend(), valuation_time));
     if (!dates.empty() && dates.back() == maturity)
       dates.pop_back();
     return dates;

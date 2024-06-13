@@ -42,7 +42,7 @@ public:
       throw std::invalid_argument("Invalid Airbag terms");
 
     // 两条腿共用空间加密中心，以便逐点相加。
-    grid.extra_centers.insert(grid.extra_centers.end(), {B_in, K});
+    grid.extra_centers.insert(grid.extra_centers.cend(), {B_in, K});
     const auto in_dates =
         this->normalize_schedule(terms.time_in, valuation_time, T);
 
@@ -52,7 +52,7 @@ public:
 
     // 两条腿共用时间网格
     std::vector<Real> leg_dates = extra_dates;
-    leg_dates.insert(leg_dates.end(), in_dates.begin(), in_dates.end());
+    leg_dates.insert(leg_dates.cend(), in_dates.cbegin(), in_dates.cend());
 
     // 第一腿：已敲入状态（纯欧式组合）
     std::vector<typename PDE::Observation> observations0{
