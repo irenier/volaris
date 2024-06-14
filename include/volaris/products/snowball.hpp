@@ -1,6 +1,7 @@
 #pragma once
 
 #include "volaris/products/barrier_product.hpp"
+#include "volaris/products/terms.hpp"
 #include <iterator>
 
 namespace volaris::products {
@@ -9,16 +10,7 @@ namespace volaris::products {
 template <std::floating_point Real = double>
 class SnowBall : public BarrierProduct<Real> {
 public:
-  struct Terms {
-    // 观察日以起息日为零点、按年计；到期日自动观察敲入和敲出。
-    std::vector<Real> time_in, time_out;
-    Real time_settle{};
-    Real B_in{}, B_out{};           // 经典雪球要求 B_in < 1 < B_out
-    Real p_in{1};                   // 敲入后的下跌参与率
-    Real c_out{}, c_div{};          // 年化敲出、到期红利票息
-    Real margin{1};                 // 敲出或到期兑付的本金基数
-    bool already_knocked_in{false}; // 估值日观察前的历史状态，合约尚未敲出
-  };
+  using Terms = SnowBallTerms<Real>;
 
   /// valuation_time 与观察日使用同一起息日。volatility(t, S) 接收归一化现价。
   template <engine::Curve<Real> RateCurve, engine::Curve<Real> DivCurve,
@@ -27,18 +19,13 @@ public:
            typename engine::BarrierPDE<Real>::Grid grid, const RateCurve &rate,
            const DivCurve &dividend, const VolModel &volatility,
            std::vector<Real> extra_dates = {}, bool store_surfaces = false) {
+    terms.validate(valuation_time);
     const Real B_in = terms.B_in;
     const Real B_out = terms.B_out;
     const Real T = terms.time_settle;
-    if (!(grid.min_spot < B_in && B_in < Real{1} && Real{1} < B_out &&
-          B_out < grid.max_spot))
+    if (!(grid.min_spot < B_in && B_out < grid.max_spot))
       throw std::invalid_argument(
           "Snowball requires min_spot < B_in < 1 < B_out < max_spot");
-    if (!(Real{0} <= valuation_time && valuation_time <= T &&
-          std::isfinite(T)) ||
-        !std::isfinite(terms.p_in) || !std::isfinite(terms.margin) ||
-        !std::isfinite(terms.c_out) || !std::isfinite(terms.c_div))
-      throw std::invalid_argument("Invalid snowball terms");
 
     // 两条腿共用空间加密中心，以便逐点相加。
     grid.extra_centers.insert(grid.extra_centers.cend(),

@@ -1,13 +1,44 @@
 #pragma once
 
 #include <cmath>
+#include <concepts>
+#include <cstdint>
+#include <mdspan>
 #include <numbers>
 #include <numeric>
 
-namespace volaris::core {
+namespace volaris {
+
+namespace engine {
+
+template <typename F, typename Real>
+concept Curve =
+    std::floating_point<Real> && std::regular_invocable<const F &, Real> &&
+    std::convertible_to<std::invoke_result_t<const F &, Real>, Real>;
+
+template <typename F, typename Real>
+concept LocalVol =
+    std::floating_point<Real> &&
+    std::regular_invocable<const F &, Real, Real> &&
+    std::convertible_to<std::invoke_result_t<const F &, Real, Real>, Real>;
+
+template <std::floating_point Real = double>
+using SurfaceView =
+    std::mdspan<const Real, std::extents<std::size_t, std::dynamic_extent,
+                                         std::dynamic_extent>>;
+
+} // namespace engine
+
+namespace core {
 
 template <typename Real> inline Real normal_cdf(Real x) {
   return Real{0.5} * std::erfc(-x / std::numbers::sqrt2_v<Real>);
+}
+
+template <typename Real, engine::Curve<Real> Fn>
+inline Real simpson_rule(const Fn &f, Real a, Real b) {
+  const Real mid = std::midpoint(a, b);
+  return (b - a) * (f(a) + Real{4} * f(mid) + f(b)) / Real{6};
 }
 
 /// 在单调递增映射 F 上用牛顿-二分法反解 F(s) = target
@@ -44,4 +75,16 @@ inline Real newton_bisection(const Func &F, const Deriv &dF, Real target,
     }
   }
 }
-} // namespace volaris::core
+
+/// SplitMix64 64 位无状态混合/种子派生函数（Stafford Mix13）。
+/// 参考来源：Sebastiano Vigna (Public Domain):
+/// https://prng.di.unimi.it/splitmix64.c
+constexpr std::uint64_t splitmix64(std::uint64_t x) noexcept {
+  x += 0x9e3779b97f4a7c15ULL;
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+  return x ^ (x >> 31);
+}
+
+} // namespace core
+} // namespace volaris

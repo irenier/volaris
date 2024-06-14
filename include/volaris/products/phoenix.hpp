@@ -1,6 +1,7 @@
 #pragma once
 
 #include "volaris/products/barrier_product.hpp"
+#include "volaris/products/terms.hpp"
 #include <iterator>
 
 namespace volaris::products {
@@ -9,18 +10,7 @@ namespace volaris::products {
 template <std::floating_point Real = double>
 class Phoenix : public BarrierProduct<Real> {
 public:
-  struct Terms {
-    // 观察日以起息日为零点、按年计；到期日自动观察敲入、敲出与派息。
-    // 锁定期内只派息不敲出时，将对应日期放入 time_yield 而不放入 time_out。
-    std::vector<Real> time_in, time_out, time_yield;
-    Real time_settle{};
-    Real B_in{}, B_out{}; // 要求 B_in < 1 <= B_out
-    Real B_yield{}; // 派息障碍（S >= B_yield 派息，要求 < 1；0 表示必派息）
-    Real p_in{1};   // 敲入后的下跌参与率
-    Real c{};       // 每期固定派息比例（非年化）
-    Real margin{1}; // 敲出或到期兑付的本金基数
-    bool already_knocked_in{false}; // 估值日观察前的历史状态，合约尚未敲出
-  };
+  using Terms = PhoenixTerms<Real>;
 
   /// valuation_time 与观察日使用同一起息日。volatility(t, S) 接收归一化现价。
   template <engine::Curve<Real> RateCurve, engine::Curve<Real> DivCurve,
@@ -29,24 +19,18 @@ public:
           typename engine::BarrierPDE<Real>::Grid grid, const RateCurve &rate,
           const DivCurve &dividend, const VolModel &volatility,
           std::vector<Real> extra_dates = {}, bool store_surfaces = false) {
+    terms.validate(valuation_time);
     const Real B_in = terms.B_in;
     const Real B_out = terms.B_out;
     const Real B_yield = terms.B_yield;
     const Real T = terms.time_settle;
     const bool has_yield_barrier = (B_yield > Real{0});
-    if (!(grid.min_spot < B_in && B_in < Real{1} && Real{1} <= B_out &&
-          B_out < grid.max_spot))
+    if (!(grid.min_spot < B_in && B_out < grid.max_spot))
       throw std::invalid_argument(
           "Phoenix requires min_spot < B_in < 1 <= B_out < max_spot");
-    if (!std::isfinite(B_yield) || B_yield < Real{0} || B_yield >= Real{1} ||
-        (has_yield_barrier && !(grid.min_spot < B_yield)))
+    if (has_yield_barrier && !(grid.min_spot < B_yield))
       throw std::invalid_argument(
           "Phoenix requires B_yield == 0 or min_spot < B_yield < 1");
-    if (!(Real{0} <= valuation_time && valuation_time <= T &&
-          std::isfinite(T)) ||
-        !std::isfinite(terms.p_in) || !std::isfinite(terms.margin) ||
-        !std::isfinite(terms.c))
-      throw std::invalid_argument("Invalid Phoenix terms");
 
     // 两条腿共用空间加密中心，以便逐点相加。
     grid.extra_centers.insert(grid.extra_centers.cend(),

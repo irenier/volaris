@@ -4,11 +4,9 @@
 #include "volaris/core/linalg.hpp"
 #include <algorithm>
 #include <cmath>
-#include <concepts>
 #include <cstddef>
 #include <functional>
 #include <limits>
-#include <mdspan>
 #include <print>
 #include <span>
 #include <stdexcept>
@@ -16,22 +14,6 @@
 #include <vector>
 
 namespace volaris::engine {
-
-template <typename F, typename Real>
-concept Curve =
-    std::floating_point<Real> && std::regular_invocable<const F &, Real> &&
-    std::convertible_to<std::invoke_result_t<const F &, Real>, Real>;
-
-template <typename F, typename Real>
-concept LocalVol =
-    std::floating_point<Real> &&
-    std::regular_invocable<const F &, Real, Real> &&
-    std::convertible_to<std::invoke_result_t<const F &, Real, Real>, Real>;
-
-template <std::floating_point Real = double>
-using SurfaceView =
-    std::mdspan<const Real, std::extents<std::size_t, std::dynamic_extent,
-                                         std::dynamic_extent>>;
 
 template <std::floating_point Real = double> class BarrierPDE {
 public:

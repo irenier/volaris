@@ -1,6 +1,7 @@
 #pragma once
 
 #include "volaris/products/barrier_product.hpp"
+#include "volaris/products/terms.hpp"
 #include <iterator>
 
 namespace volaris::products {
@@ -11,17 +12,7 @@ namespace volaris::products {
 template <std::floating_point Real = double>
 class Accumulator : public BarrierProduct<Real> {
 public:
-  struct Terms {
-    // 观察日以起息日为零点、按年计；到期日自动观察敲出与交割。
-    // 锁定期内只交割不敲出时，将对应日期放入 time_yield 而不放入 time_out。
-    std::vector<Real> time_out, time_yield;
-    Real time_settle{};
-    Real K{};           // 执行价
-    Real B_out{};       // 敲出障碍（累购要求 K < B_out，累沽要求 B_out < K）
-    Real G{2};          // 亏损侧杠杆倍数（盈利侧为 1，要求 G >= 0）
-    bool is_call{true}; // true: 累购（向上敲出），false: 累沽（向下敲出）
-    bool overlap_settle{true}; // 敲出与交割重合日触发敲出时，当日是否仍交割
-  };
+  using Terms = AccumulatorTerms<Real>;
 
   /// valuation_time 与观察日使用同一起息日。volatility(t, S)
   /// 接收与网格同单位的标的现价。
@@ -32,23 +23,20 @@ public:
               const RateCurve &rate, const DivCurve &dividend,
               const VolModel &volatility, std::vector<Real> extra_dates = {},
               bool store_surfaces = false) {
+    terms.validate(valuation_time);
     const Real K = terms.K;
     const Real B_out = terms.B_out;
     const Real G = terms.G;
     const Real T = terms.time_settle;
     if (terms.is_call) {
-      if (!(grid.min_spot < K && K < B_out && B_out < grid.max_spot))
+      if (!(grid.min_spot < K && B_out < grid.max_spot))
         throw std::invalid_argument(
             "Call Accumulator requires min_spot < K < B_out < max_spot");
     } else {
-      if (!(grid.min_spot < B_out && B_out < K && K < grid.max_spot))
+      if (!(grid.min_spot < B_out && K < grid.max_spot))
         throw std::invalid_argument(
             "Put Accumulator requires min_spot < B_out < K < max_spot");
     }
-    if (!(Real{0} <= valuation_time && valuation_time <= T &&
-          std::isfinite(T)) ||
-        !std::isfinite(G) || G < Real{0})
-      throw std::invalid_argument("Invalid Accumulator terms");
 
     const auto out_dates =
         this->normalize_schedule(terms.time_out, valuation_time, T);

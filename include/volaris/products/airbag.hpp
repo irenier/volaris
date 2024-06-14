@@ -1,6 +1,7 @@
 #pragma once
 
 #include "volaris/products/barrier_product.hpp"
+#include "volaris/products/terms.hpp"
 
 namespace volaris::products {
 
@@ -9,17 +10,7 @@ namespace volaris::products {
 template <std::floating_point Real = double>
 class Airbag : public BarrierProduct<Real> {
 public:
-  struct Terms {
-    // 观察日以起息日为零点、按年计；到期日自动观察敲入。
-    std::vector<Real> time_in;
-    Real time_settle{};
-    Real K{};                       // 执行价 K > B_in
-    Real B_in{};                    // 敲入价
-    Real p_in{1};                   // 敲入后的下跌参与率
-    Real p_call{1};                 // 未敲入的上涨参与率
-    Real p_reset{1};                // 敲入后重置的上涨参与率
-    bool already_knocked_in{false}; // 估值日观察前的历史敲入状态
-  };
+  using Terms = AirbagTerms<Real>;
 
   /// valuation_time 与观察日使用同一起息日。volatility(t, S)
   /// 接收与网格同单位的标的现价。
@@ -29,17 +20,13 @@ public:
          typename engine::BarrierPDE<Real>::Grid grid, const RateCurve &rate,
          const DivCurve &dividend, const VolModel &volatility,
          std::vector<Real> extra_dates = {}, bool store_surfaces = false) {
+    terms.validate(valuation_time);
     const Real K = terms.K;
     const Real B_in = terms.B_in;
     const Real T = terms.time_settle;
-    if (!(grid.min_spot < B_in && B_in < K && K < grid.max_spot))
+    if (!(grid.min_spot < B_in && K < grid.max_spot))
       throw std::invalid_argument(
           "Airbag requires min_spot < B_in < K < max_spot");
-    if (!(Real{0} <= valuation_time && valuation_time <= T &&
-          std::isfinite(T)) ||
-        !std::isfinite(terms.p_in) || !std::isfinite(terms.p_call) ||
-        !std::isfinite(terms.p_reset))
-      throw std::invalid_argument("Invalid Airbag terms");
 
     // 两条腿共用空间加密中心，以便逐点相加。
     grid.extra_centers.insert(grid.extra_centers.cend(), {B_in, K});
