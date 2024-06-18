@@ -1,5 +1,6 @@
 #pragma once
 
+#include "volaris/engine/barrier_mc.hpp"
 #include "volaris/products/barrier_product.hpp"
 #include "volaris/products/terms.hpp"
 #include <iterator>
@@ -115,6 +116,63 @@ public:
     }
 
     this->accumulate_surfaces();
+  }
+};
+
+template <std::floating_point Real = double>
+class SnowBallMC : public engine::MonteCarloBase<SnowBallMC<Real>, Real> {
+  friend class engine::MonteCarloBase<SnowBallMC<Real>, Real>;
+
+public:
+  using Terms = SnowBallTerms<Real>;
+
+  explicit SnowBallMC(Terms terms) : terms_(std::move(terms)) {
+    terms_.validate();
+  }
+
+private:
+  Terms terms_;
+
+  Real maturity() const noexcept { return terms_.time_settle; }
+
+  std::vector<engine::MCEvent<Real>> events(Real valuation_time) const {
+    if (!(Real{0} <= valuation_time))
+      throw std::invalid_argument("valuation_time must be non-negative");
+    std::vector<engine::MCEvent<Real>> dates;
+    dates.reserve(terms_.time_in.size() + terms_.time_out.size());
+    for (Real t : terms_.time_in)
+      dates.push_back({t, engine::EventFlag::KnockIn});
+    for (Real t : terms_.time_out)
+      dates.push_back({t, engine::EventFlag::KnockOut});
+    return dates;
+  }
+
+  bool init_state() const noexcept { return terms_.already_knocked_in; }
+
+  engine::StepResult<Real> on_observation(engine::EventFlag flag, Real t,
+                                          Real spot,
+                                          bool &knocked_in) const noexcept {
+    if (engine::has_flag(flag, engine::EventFlag::KnockOut) &&
+        spot >= terms_.B_out) {
+      return {.cashflow = terms_.margin + terms_.c_out * t, .terminated = true};
+    }
+    if (engine::has_flag(flag, engine::EventFlag::KnockIn) &&
+        spot <= terms_.B_in) {
+      knocked_in = true;
+    }
+    return {};
+  }
+
+  Real on_maturity(Real spot, bool knocked_in) const noexcept {
+    const auto res =
+        on_observation(engine::EventFlag::KnockIn | engine::EventFlag::KnockOut,
+                       maturity(), spot, knocked_in);
+    if (res.terminated)
+      return res.cashflow;
+    if (knocked_in)
+      return terms_.margin - terms_.p_in * std::max(Real{1} - spot, Real{0});
+    else
+      return terms_.margin + terms_.c_div * maturity();
   }
 };
 

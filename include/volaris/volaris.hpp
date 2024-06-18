@@ -2,6 +2,7 @@
 
 #include "volaris/core/linalg.hpp"
 
+#include "volaris/engine/barrier_mc.hpp"
 #include "volaris/engine/barrier_pde.hpp"
 
 #include "volaris/products/accumulator.hpp"

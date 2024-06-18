@@ -1,10 +1,11 @@
-#include "volaris/volaris.hpp"
+#include "volaris/products/sharkfin.hpp"
 #include <chrono>
 #include <print>
 #include <string>
 
 int main(int argc, char **argv) {
   using SharkFin = volaris::products::SharkFin<double>;
+  using SharkFinMC = volaris::products::SharkFinMC<double>;
 
   if (argc > 2) {
     std::println(stderr, "Usage: {} [output.h5]", argv[0]);
@@ -36,34 +37,60 @@ int main(int argc, char **argv) {
       .max_time_step = 1.0 / 1000.0,
   };
 
+  constexpr double valuation_time = 0.0;
+  const auto rate = [](double) { return 0.03; };
+  const auto dividend = [](double) { return 0.0; };
+  const auto volatility = [](double, double) { return 0.13; };
+
   const bool save_h5 = (argc == 2);
   const auto t0 = std::chrono::steady_clock::now();
-  const SharkFin airbag(
-      0.0, terms, grid, [](double) { return 0.03; }, [](double) { return 0.0; },
-      [](double, double) { return 0.13; }, {}, save_h5);
-  const double elapsed = std::chrono::duration<double, std::nano>(
-                             std::chrono::steady_clock::now() - t0)
-                             .count();
+  const SharkFin sharkfin(valuation_time, terms, grid, rate, dividend,
+                          volatility, {}, save_h5);
+  const double elapsed =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
+          .count();
 
-  const std::string sep(68, '-');
+  const SharkFinMC mc(terms);
+  const volaris::engine::MCConfig<double> mc_cfg{.n_paths = 200000};
+
+  const auto mc_t0 = std::chrono::steady_clock::now();
+  constexpr double spots[] = {0.75, 0.80, 0.85, 0.90, 0.95, 1.00,
+                              1.05, 1.10, 1.15, 1.20, 1.25};
+  std::vector<volaris::engine::MCResult<double>> mc_results;
+  mc_results.reserve(std::size(spots));
+  for (double s : spots) {
+    mc_results.push_back(
+        mc.price(valuation_time, s, rate, dividend, volatility, mc_cfg));
+  }
+  const double mc_elapsed =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - mc_t0)
+          .count();
+
+  const std::string sep(112, '-');
   std::println("SharkFin PDE  (grid: {} x {}, elapsed: {:.2f} s)",
-               airbag.times().size(), airbag.spots().size(), elapsed / 1e9);
+               sharkfin.times().size(), sharkfin.spots().size(), elapsed);
+  std::println("SharkFin MC   (paths: {}, {} spots, elapsed: {:.2f} s)",
+               mc_cfg.n_paths, std::size(spots), mc_elapsed);
   std::println("{}", sep);
-  std::println("{:>6} {:>13} {:>13} {:>13} {:>13} {:>11}", "Spot", "Price",
-               "Delta", "Gamma", "Theta/yr", "Vega");
+  std::println("{:>6} {:>12} {:>12} {:>10} {:>11} {:>12} {:>12} {:>12} {:>12}",
+               "Spot", "PDE Price", "MC Price", "MC SE", "Diff", "Delta",
+               "Gamma", "Theta/yr", "Vega");
   std::println("{}", sep);
-  for (double s :
-       {0.75, 0.80, 0.85, 0.90, 0.95, 1.00, 1.05, 1.10, 1.15, 1.20, 1.25}) {
-    std::println("{:>6.2f} {:>13.4e} {:>13.4e} {:>13.4e} {:>13.4e} {:>13.4e}",
-                 s, airbag.price(s), airbag.delta(s), airbag.gamma(s),
-                 airbag.theta(s), airbag.vega(s));
+  for (std::size_t i = 0; i < std::size(spots); ++i) {
+    const double s = spots[i];
+    const double p_pde = sharkfin.price(s);
+    const auto [p_mc, se_mc] = mc_results[i];
+    std::println("{:>6.2f} {:>12.4e} {:>12.4e} {:>10.2e} {:>+11.2e} {:>12.4e} "
+                 "{:>12.4e} {:>12.4e} {:>12.4e}",
+                 s, p_pde, p_mc, se_mc, p_pde - p_mc, sharkfin.delta(s),
+                 sharkfin.gamma(s), sharkfin.theta(s), sharkfin.vega(s));
   }
   std::println("{}", sep);
 
 #if __has_include(<hdf5_hl.h>)
   if (save_h5) {
     try {
-      airbag.save_surfaces(argv[1]);
+      sharkfin.save_surfaces(argv[1]);
       std::println("Saved surfaces -> {}", argv[1]);
     } catch (const std::exception &e) {
       std::println(stderr, "Failed to save surfaces: {}", e.what());

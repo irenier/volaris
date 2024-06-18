@@ -1,5 +1,6 @@
 #pragma once
 
+#include "volaris/engine/barrier_mc.hpp"
 #include "volaris/products/barrier_product.hpp"
 #include "volaris/products/terms.hpp"
 
@@ -105,6 +106,61 @@ public:
         rate, dividend, volatility, std::move(extra_dates), store_surfaces);
 
     this->accumulate_surfaces();
+  }
+};
+
+template <std::floating_point Real = double>
+class SharkFinMC : public engine::MonteCarloBase<SharkFinMC<Real>, Real> {
+  friend class engine::MonteCarloBase<SharkFinMC<Real>, Real>;
+
+public:
+  using Terms = SharkFinTerms<Real>;
+
+  explicit SharkFinMC(Terms terms) : terms_(std::move(terms)) {
+    terms_.validate();
+  }
+
+private:
+  using typename engine::MonteCarloBase<SharkFinMC<Real>, Real>::EmptyState;
+
+  Terms terms_;
+
+  Real maturity() const noexcept { return terms_.time_settle; }
+
+  std::vector<engine::MCEvent<Real>> events(Real valuation_time) const {
+    if (!(Real{0} <= valuation_time))
+      throw std::invalid_argument("valuation_time must be non-negative");
+    std::vector<engine::MCEvent<Real>> dates;
+    dates.reserve(terms_.time_out.size());
+    for (Real t : terms_.time_out)
+      dates.push_back({t, engine::EventFlag::KnockOut});
+    return dates;
+  }
+
+  engine::StepResult<Real> on_observation(engine::EventFlag flag, Real t,
+                                          Real spot,
+                                          EmptyState) const noexcept {
+    if (engine::has_flag(flag, engine::EventFlag::KnockOut)) {
+      if (std::isfinite(terms_.B_lower) && spot <= terms_.B_lower)
+        return {.cashflow = terms_.c_L * t, .terminated = true};
+      if (std::isfinite(terms_.B_upper) && spot >= terms_.B_upper)
+        return {.cashflow = terms_.c_U * t, .terminated = true};
+    }
+    return {};
+  }
+
+  Real on_maturity(Real spot, EmptyState state) const noexcept {
+    const auto result =
+        on_observation(engine::EventFlag::KnockOut, maturity(), spot, state);
+    if (result.terminated)
+      return result.cashflow;
+
+    Real payoff = Real{0};
+    if (std::isfinite(terms_.B_lower))
+      payoff += terms_.p_L * std::max(Real{0}, terms_.K_lower - spot);
+    if (std::isfinite(terms_.B_upper))
+      payoff += terms_.p_U * std::max(Real{0}, spot - terms_.K_upper);
+    return payoff;
   }
 };
 
