@@ -113,8 +113,9 @@ template <std::floating_point Real = double> struct StepContext {
   Real df{}; // 步末贴现因子 exp(-∫_{T0}^{t_curr} r(s) ds)
 };
 
-/// CRTP Monte Carlo 基类（同时支持离散观察与连续障碍）。
-/// 派生类需提供（须为 public，或声明 MonteCarloBase<Derived, Real> 为友元）：
+/// 基于 C++23 deducing this 的静态多态 Monte Carlo 基类
+// （同时支持离散观察与连续障碍）。 派生类需提供（须为 public，
+// 或声明 MonteCarloBase<Real> 为友元）：
 /// - Real maturity() const
 /// - std::vector<MCEvent<Real>> events(Real valuation_time) const
 /// - Real on_maturity(Real spot, const PathState &state) const
@@ -124,17 +125,16 @@ template <std::floating_point Real = double> struct StepContext {
 ///                                   PathState &state) const
 /// - StepResult<Real> on_step(const StepContext<Real> &ctx, PathState &state,
 ///                            std::mt19937_64 &rng) const
-template <typename Derived, std::floating_point Real = double>
-class MonteCarloBase {
+template <std::floating_point Real = double> class MonteCarloBase {
 public:
   template <
       Curve<Real> RateCurve, Curve<Real> DivCurve, LocalVol<Real> VolModel,
       NormalSequenceGenerator<Real> Generator = Mt19937NormalGenerator<Real>>
-  MCResult<Real> price(Real valuation_time, Real spot, const RateCurve &rate,
-                       const DivCurve &dividend, const VolModel &volatility,
+  MCResult<Real> price(this const auto &self, Real valuation_time, Real spot,
+                       const RateCurve &rate, const DivCurve &dividend,
+                       const VolModel &volatility,
                        const MCConfig<Real> &cfg = {},
-                       const Generator &generator = {}) const {
-    const auto &self = static_cast<const Derived &>(*this);
+                       const Generator &generator = {}) {
     const Real maturity = self.maturity();
     if (!std::isfinite(valuation_time) || !std::isfinite(maturity) ||
         !(valuation_time <= maturity) || !std::isfinite(spot) ||
@@ -146,11 +146,17 @@ public:
     const auto schedule =
         build_schedule(valuation_time, maturity, self.events(valuation_time),
                        rate, dividend, cfg.max_time_step);
-    return simulate(valuation_time, spot, schedule, volatility, cfg, generator);
+    return simulate(self, valuation_time, spot, schedule, volatility, cfg,
+                    generator);
   }
 
 protected:
   MonteCarloBase() = default;
+  MonteCarloBase(const MonteCarloBase &) = default;
+  MonteCarloBase &operator=(const MonteCarloBase &) = default;
+  MonteCarloBase(MonteCarloBase &&) = default;
+  MonteCarloBase &operator=(MonteCarloBase &&) = default;
+  ~MonteCarloBase() = default;
 
   struct EmptyState {};
   EmptyState init_state() const noexcept { return {}; }
@@ -323,11 +329,11 @@ private:
     return sched;
   }
 
-  template <LocalVol<Real> VolModel>
-  Real simulate_path(Real valuation_time, Real spot, const Schedule &sched,
-                     const VolModel &vol, std::span<const Real> z_buf,
-                     Real z_sign, std::mt19937_64 &aux_rng) const {
-    const auto &self = static_cast<const Derived &>(*this);
+  template <typename Self, LocalVol<Real> VolModel>
+  static Real simulate_path(const Self &self, Real valuation_time, Real spot,
+                            const Schedule &sched, const VolModel &vol,
+                            std::span<const Real> z_buf, Real z_sign,
+                            std::mt19937_64 &aux_rng) {
     auto state = self.init_state();
     Real S = spot;
     Real pv = Real{0};
@@ -416,15 +422,17 @@ private:
     }
   };
 
-  template <LocalVol<Real> VolModel, NormalSequenceGenerator<Real> Generator>
-  MCResult<Real> simulate(Real valuation_time, Real spot, const Schedule &sched,
-                          const VolModel &vol, const MCConfig<Real> &cfg,
-                          const Generator &generator) const {
+  template <typename Self, LocalVol<Real> VolModel,
+            NormalSequenceGenerator<Real> Generator>
+  static MCResult<Real> simulate(const Self &self, Real valuation_time,
+                                 Real spot, const Schedule &sched,
+                                 const VolModel &vol, const MCConfig<Real> &cfg,
+                                 const Generator &generator) {
     const std::size_t dim = sched.steps.size();
     // 估值日即到期日：无需时间步演化，仅执行初始观察与到期结算
     if (dim == 0) {
       std::mt19937_64 aux_rng(core::splitmix64(cfg.seed));
-      return {.price = simulate_path(valuation_time, spot, sched, vol, {},
+      return {.price = simulate_path(self, valuation_time, spot, sched, vol, {},
                                      Real{1}, aux_rng),
               .std_error = Real{0}};
     }
@@ -453,11 +461,11 @@ private:
         RunningStats local{};
         for (std::size_t i = begin; i < end; ++i) {
           chunk_gen.fill(z_buf);
-          Real sample = simulate_path(valuation_time, spot, sched, vol, z_buf,
-                                      Real{1}, aux_rng);
+          Real sample = simulate_path(self, valuation_time, spot, sched, vol,
+                                      z_buf, Real{1}, aux_rng);
           if (cfg.antithetic) {
-            const Real anti = simulate_path(valuation_time, spot, sched, vol,
-                                            z_buf, Real{-1}, aux_rng);
+            const Real anti = simulate_path(self, valuation_time, spot, sched,
+                                            vol, z_buf, Real{-1}, aux_rng);
             sample = Real{0.5} * (sample + anti);
           }
           local.push(sample);

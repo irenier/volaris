@@ -120,8 +120,8 @@ public:
 };
 
 template <std::floating_point Real = double>
-class SnowBallMC : public engine::MonteCarloBase<SnowBallMC<Real>, Real> {
-  friend class engine::MonteCarloBase<SnowBallMC<Real>, Real>;
+class SnowBallMC : public engine::MonteCarloBase<Real> {
+  friend class engine::MonteCarloBase<Real>;
 
 public:
   using Terms = SnowBallTerms<Real>;

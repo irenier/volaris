@@ -8,6 +8,10 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 include(CheckCXXCompilerFlag)
 include(CheckIPOSupported)
 
+if(APPLE)
+    list(PREPEND CMAKE_PREFIX_PATH "/opt/homebrew/opt/libomp")
+endif()
+
 find_package(OpenMP)
 find_package(HDF5 COMPONENTS C HL)
 

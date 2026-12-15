@@ -110,8 +110,8 @@ public:
 };
 
 template <std::floating_point Real = double>
-class SharkFinMC : public engine::MonteCarloBase<SharkFinMC<Real>, Real> {
-  friend class engine::MonteCarloBase<SharkFinMC<Real>, Real>;
+class SharkFinMC : public engine::MonteCarloBase<Real> {
+  friend class engine::MonteCarloBase<Real>;
 
 public:
   using Terms = SharkFinTerms<Real>;
@@ -121,7 +121,7 @@ public:
   }
 
 private:
-  using typename engine::MonteCarloBase<SharkFinMC<Real>, Real>::EmptyState;
+  using typename engine::MonteCarloBase<Real>::EmptyState;
 
   Terms terms_;
 

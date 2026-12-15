@@ -167,8 +167,8 @@ public:
 };
 
 template <std::floating_point Real = double>
-class PhoenixMC : public engine::MonteCarloBase<PhoenixMC<Real>, Real> {
-  friend class engine::MonteCarloBase<PhoenixMC<Real>, Real>;
+class PhoenixMC : public engine::MonteCarloBase<Real> {
+  friend class engine::MonteCarloBase<Real>;
 
 public:
   using Terms = PhoenixTerms<Real>;

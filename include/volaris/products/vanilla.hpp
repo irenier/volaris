@@ -70,8 +70,8 @@ public:
 
 /// 欧式香草期权的蒙特卡洛定价。
 template <std::floating_point Real = double>
-class VanillaMC : public engine::MonteCarloBase<VanillaMC<Real>, Real> {
-  friend engine::MonteCarloBase<VanillaMC<Real>, Real>;
+class VanillaMC : public engine::MonteCarloBase<Real> {
+  friend class engine::MonteCarloBase<Real>;
 
 public:
   using Terms = VanillaTerms<Real>;
@@ -90,9 +90,7 @@ private:
     return {};
   }
 
-  Real on_maturity(
-      Real spot,
-      typename engine::MonteCarloBase<VanillaMC<Real>, Real>::EmptyState)
+  Real on_maturity(Real spot, typename engine::MonteCarloBase<Real>::EmptyState)
       const noexcept {
     return std::max(Real{0},
                     terms_.is_call ? spot - terms_.K : terms_.K - spot);
@@ -170,9 +168,8 @@ public:
 
 /// 同到期日的组合各腿使用同一条模拟路径结算。
 template <std::floating_point Real = double>
-class VanillaPortfolioMC
-    : public engine::MonteCarloBase<VanillaPortfolioMC<Real>, Real> {
-  friend engine::MonteCarloBase<VanillaPortfolioMC<Real>, Real>;
+class VanillaPortfolioMC : public engine::MonteCarloBase<Real> {
+  friend class engine::MonteCarloBase<Real>;
 
 public:
   using Terms = VanillaPortfolioTerms<Real>;
@@ -191,10 +188,8 @@ private:
     return {};
   }
 
-  Real on_maturity(
-      Real spot,
-      typename engine::MonteCarloBase<VanillaPortfolioMC<Real>,
-                                      Real>::EmptyState) const noexcept {
+  Real on_maturity(Real spot, typename engine::MonteCarloBase<Real>::EmptyState)
+      const noexcept {
     Real payoff = terms_.underlying_position * spot;
     for (const auto &leg : terms_.legs)
       payoff += leg.position *

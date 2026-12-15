@@ -159,8 +159,8 @@ public:
 };
 
 template <std::floating_point Real = double>
-class AccumulatorMC : public engine::MonteCarloBase<AccumulatorMC<Real>, Real> {
-  friend class engine::MonteCarloBase<AccumulatorMC<Real>, Real>;
+class AccumulatorMC : public engine::MonteCarloBase<Real> {
+  friend class engine::MonteCarloBase<Real>;
 
 public:
   using Terms = AccumulatorTerms<Real>;
@@ -170,7 +170,7 @@ public:
   }
 
 private:
-  using typename engine::MonteCarloBase<AccumulatorMC<Real>, Real>::EmptyState;
+  using typename engine::MonteCarloBase<Real>::EmptyState;
 
   Terms terms_;
 

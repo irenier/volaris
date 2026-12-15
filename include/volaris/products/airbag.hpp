@@ -81,8 +81,8 @@ public:
 };
 
 template <std::floating_point Real = double>
-class AirbagMC : public engine::MonteCarloBase<AirbagMC<Real>, Real> {
-  friend class engine::MonteCarloBase<AirbagMC<Real>, Real>;
+class AirbagMC : public engine::MonteCarloBase<Real> {
+  friend class engine::MonteCarloBase<Real>;
 
 public:
   using Terms = AirbagTerms<Real>;
