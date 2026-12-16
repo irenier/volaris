@@ -782,7 +782,7 @@ TEST_CASE("Product/Phoenix_LockupFCNAndMidTerm_PDE_MC") {
     CHECK_NEAR(mc.price(0.75, 1.03, r, q, vol, mc_cfg).price, 1.02, 1e-12);
 
     // At t0 = 0.25 (yield-only): S = 0.85 satisfies S >= B_yield -> receives c
-    // (closed interval convention documented in products.md!)
+    // (closed interval convention documented in docs/products.md!)
     const Phoenix<double> pde_y(0.25, terms, grid, r, q, vol);
     const auto mc_y = mc.price(0.25, 0.85, r, q, vol, mc_cfg);
     CHECK_PDE_MC(pde_y.price(0.85), mc_y, 1.5e-3, 4.0, 1.5e-3,

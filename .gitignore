@@ -67,6 +67,4 @@ vcpkg_installed/
 Testing/
 .cache/
 
-julia/
 python/
-docs/
